@@ -16,17 +16,29 @@ from openfoam_target import database_path_for_config, generation_convention, run
 from utils import load_case_files, run_command, run_openfoam_utility, reject_symbolic_links, case_file_key, resolve_case_file, is_processor_dir, _is_numeric_name, is_initial_time_dir
 from .input_writer import initial_write, build_allrun, rewrite_files
 from .case_paths import safe_case_path, safe_case_relative_from_text, safe_case_relative_path
-from .mesh import copy_custom_mesh, handle_gmsh_mesh, prepare_gmsh_script, prepare_custom_mesh, _missing_mesh_files, _MESH_FILES
+from .mesh import check_native_mesh, copy_custom_mesh, handle_gmsh_mesh, prepare_gmsh_script, prepare_custom_mesh, _missing_mesh_files, _MESH_FILES
 from .static_review import review_stage_inputs, finish_static_repair
 from .case_workspace import CaseWorkspace
 from .review_history import ReviewHistory
 from .plan import SubtaskModel, retrieve_mesh_reference
+from .native_reference import native_dictionary_context, mesh_reference_content
 from models import StageOperation
 from .stage_plan import OPERATION_CONTRACT, MESH_STAGE_CONTRACT, mesh_operation_updates, check_mesh_plan, check_stage_inputs, check_stage_script, script_commands, replace_pending_tasks, resolve_file_tasks, pending_file_creates, unwritten_file_errors, stage_outcome, operation_script_errors, invoke_stage_model
 from .run_hpc import HpcWorkflowStop, hpc_execution_outputs
 from .execution_logs import archive_native_logs, declared_startup_inputs, snapshot_execution_logs, current_execution_logs, scan_execution_log, check_execution_outputs, check_diagnostic_outputs
 from .case_inputs import read_case_inputs, canonical_input_protections, _input_paths
 from .run_local import _execution_output
+from .review_policy import SOURCE_AUTHORITY_POLICY
+
+
+MESH_REFERENCE_POLICY = (
+    SOURCE_AUTHORITY_POLICY + " " +
+    "For compatible tutorial geometry, preserve coordinates, curved edges, block connectivity "
+    "and grading unless the requirement calls for a change. Count cells from the actual "
+    "block subdivisions before adapting resolution: retain an already compliant mesh. "
+    "If coarsening is necessary, preserve relative blockwise and directional resolutions; "
+    "geometrically different blocks need not have identical subdivision counts. "
+)
 
 
 class FinalReconstruction(BaseModel):
@@ -121,6 +133,8 @@ def plan_meshing(state):
     if reference is None:
         reference = retrieve_mesh_reference(state, input_context)
         print(f"<mesh_reference>{reference['case']}: {reference['reason']}</mesh_reference>")
+    reference = {**reference, 'native_dictionary_references': native_dictionary_context(
+        (reference.get('content') or '') + '\n' + (reference.get('script') or ''))}
     prompt = (
         f"<user_requirement>{state['user_requirement']}</user_requirement>\n"
         f"<custom_mesh_path>{state.get('custom_mesh_path') or ''}</custom_mesh_path>\n"
@@ -146,7 +160,7 @@ def plan_meshing(state):
     plan = invoke_stage_model(
         state["llm_service"],
         prompt,
-        OPERATION_CONTRACT + MESH_STAGE_CONTRACT + " Prepare the final mesh in constant/polyMesh for a single-region case, or constant/<region>/polyMesh for every active region declared by native constant/regionProperties. "
+        OPERATION_CONTRACT + MESH_STAGE_CONTRACT + MESH_REFERENCE_POLICY + " Prepare the final mesh in constant/polyMesh for a single-region case, or constant/<region>/polyMesh for every active region declared by native constant/regionProperties. "
         "An unused assembly mesh at constant/polyMesh does not replace active regional meshes. "
         "Time-directory or unreconstructed parallel meshes require explicit overwrite/reconstruction operations. "
         "For final parallel reconstruction, declare final_reconstruction with exact partition source paths for every active region "
@@ -245,9 +259,10 @@ def _write_mesh_files(state, *, file_written_callback=None):
         case_dir=str(case), subtasks=tasks,
         user_requirement=state["user_requirement"] + "\nWrite only the mesh-stage "
         "files. Any controlDict here is the minimal bootstrap for mesh utilities."
+        + "\n" + MESH_REFERENCE_POLICY
         + f"\n<mesh_boundary_plan>{state['mesh_boundary_plan']}</mesh_boundary_plan>"
         + f"\n<approved_operations>{state['mesh_operations']}</approved_operations>\nFollow the approved operations; do not independently select commands.",
-        tutorial_reference=state["mesh_reference"]["content"]
+        tutorial_reference=mesh_reference_content(state["mesh_reference"])
         + f"\n<mesh_script_reference>{state['mesh_reference']['script']}</mesh_script_reference>"
         + f"\nExisting case files; preserve settings not requested to change:\n{state.get('foamfiles') or ''}"
         + f"\n<omitted_files>{state.get('input_omissions') or {}}</omitted_files>",
@@ -351,10 +366,7 @@ def _run_mesh_commands(state):
 
 
 def standard_meshing(state):
-    result = _run_mesh_commands(state)
-    if result['mesh_execution']['executed'] and state.get('mesh_info'):
-        result['mesh_info'] = {**state['mesh_info'], 'check_mesh_passed': None}
-    return result
+    return _run_mesh_commands(state)
 
 
 def gmsh_meshing(state):
@@ -370,6 +382,7 @@ def gmsh_meshing(state):
         llm_service=state["llm_service"],
         openfoam_target=runtime_openfoam_target(state["config"]),
         repair_feedback=state.get("review_analysis") or "",
+        check_mesh=False,
         protected_inputs=canonical_input_protections(
             state.get('case_input_source_dir'), declared_startup_inputs(state['mesh_operations'])),
         **_native_mesh_runners(state),
@@ -377,8 +390,6 @@ def gmsh_meshing(state):
     commands = script_commands(state['mesh_operations'])
     if not result.get("error_logs"):
         result.update(_run_mesh_commands(state))
-        if commands and result.get("mesh_info"):
-            result["mesh_info"]["check_mesh_passed"] = None
     result["mesh_commands"] = commands
     result['mesh_execution'] = {**state['mesh_execution'], 'backend': result.pop('native_execution')}
     result["mesh_subtasks"] = []
@@ -398,15 +409,13 @@ def custom_meshing(state):
         retry=state.get("mesh_inputs_prepared", False) or bool(state.get("repairing_mesh")),
         source_written=not state.get("mesh_inputs_prepared", False) and any((Path(state["case_dir"]) / name).resolve() == source_path
                            for name in state.get("written_files") or []),
+        check_mesh=False,
         protected_inputs=canonical_input_protections(
             state.get('case_input_source_dir'), declared_startup_inputs(state['mesh_operations'])),
         **{key: value for key, value in _native_mesh_runners(state).items() if key == "utility_runner"},
     )
     if not result.get("error_logs"):
-        commands = script_commands(state['mesh_operations'])
         result.update(_run_mesh_commands(state))
-        if commands and result.get("mesh_info"):
-            result["mesh_info"]["check_mesh_passed"] = None
     result["mesh_commands"] = script_commands(state['mesh_operations'])
     result['mesh_execution'] = {**state['mesh_execution'], 'backend': result.pop('native_execution')}
     return result
@@ -432,6 +441,7 @@ def _rewrite_mesh(state):
         case_solver=state.get("case_solver") or "", llm_service=state["llm_service"],
         config=state['config'],
         script_phase='mesh', allrun_reference=state['mesh_reference']['script'],
+        tutorial_reference=state['mesh_reference'].get('content') or '',
         static_repair=state.get('repair_source') == 'static_review',
         operations=state['mesh_operations'] if state['mesh_script_action'] != 'none' else None,
     )
@@ -598,10 +608,7 @@ def _sync_mesh_file_writes(state, result, receipts, updated_files):
 def execute_meshing(state, backend):
     current = dict(state)
     outputs = ["Allmesh.out", "Allmesh.err"] if current["mesh_script_action"] != "none" else []
-    if current.get("requires_hpc") and (
-            outputs or current["mesh_type"] == "gmsh_mesh"
-            or current["mesh_type"] == "custom_mesh" and current.get("mesh_source")
-            or current.get("final_reconstruction")):
+    if current.get("requires_hpc"):
         outputs = hpc_execution_outputs("mesh")
     protected = canonical_input_protections(current.get('case_input_source_dir'), declared_startup_inputs([
         *current['mesh_operations'], *current['solver_operations'],
@@ -760,19 +767,25 @@ def execute_meshing(state, backend):
             mesh_directories = _active_mesh_directories(Path(current["case_dir"]), current["config"])
             result["error_logs"] = validate_mesh_handoff(Path(current["case_dir"]), reconstructed_sources,
                                                         mesh_directories=mesh_directories)
+            if not result["error_logs"]:
+                checks = result["mesh_execution"].setdefault("quality_checks", [])
+                _check_delivered_meshes(current, mesh_directories, checks)
+        except HpcWorkflowStop as stop:
+            result.update(stop.state_update())
         except (OSError, ValueError, subprocess.SubprocessError, RuntimeError) as error:
-            result["error_logs"] = [{"file": "mesh_handoff", "error_content": str(error)}]
+            diagnostic = "\n".join(str(getattr(error, key, "") or "") for key in ("stdout", "stderr"))
+            result["error_logs"] = [{"file": "mesh_handoff", "error_content": f"{error}\n{diagnostic}".strip()}]
         current.update(result)
+        if result.get("termination_reason"):
+            return result
     if not current.get("error_logs"):
         try:
             mesh_info = current.get("mesh_info") or {}
             prior = {key: value for key, value in mesh_info.items()
                      if key not in {"regions", "poly_mesh_path", "boundary_text", "patch_bounds"}}
-            if (reconstructed_sources
-                    or set(mesh_directories) != set(mesh_info.get("regions", {"": mesh_info}))):
-                prior["check_mesh_passed"] = None
             result["mesh_info"] = {
                 **prior, **_mesh_boundary_info(Path(current["case_dir"]), mesh_directories),
+                "check_mesh_passed": True,
             }
         except (OSError, ValueError, KeyError, RuntimeError) as error:
             result.update(mesh_info=None, error_logs=[{
@@ -804,7 +817,12 @@ def execute_meshing(state, backend):
     if not current.get("error_logs"):
         info = result["mesh_info"]
         impact_reason = ""
-        if current.get("solver_planned"):
+        pending_trial = (current.get("visual_review_study") or {}).get("pending")
+        controlled_rerun = current.get("repair_source") == "visual_review" and pending_trial is not None
+        if current.get("solver_planned") and controlled_rerun:
+            # Execute the declared trial with its existing physical plan and explicit edits.
+            result["replan_solver"] = bool(current["pending_solver_operations"])
+        elif current.get("solver_planned"):
             impact = current["llm_service"].invoke(
                 f"<user_requirement>{current['user_requirement']}</user_requirement>\n"
                 f"<previous_mesh>{previous_mesh}</previous_mesh>\n"
@@ -818,7 +836,11 @@ def execute_meshing(state, backend):
                 "existing physical plan. Decide whether Solver Planner must reconsider physics, "
                 "solver settings or boundary conditions. Base the decision on actual results "
                 "and the request, not filenames or a fixed change checklist. Pending physical "
-                "file repairs remain available in either route.",
+                "file repairs remain available in either route. Comparison of completed native "
+                "solutions belongs after execution. A request "
+                "to rerun and observe the solution does not itself require replanning compatible "
+                "physical inputs; do not repeat an earlier mesh request already fulfilled by "
+                "the measured handoff.",
                 pydantic_obj=MeshRepairImpact,
             )
             result["replan_solver"] = impact.replan_solver or bool(current["pending_solver_operations"])
@@ -1015,6 +1037,35 @@ def _mesh_script_runner(state):
             return result
         return run
     return run_command
+
+
+def _check_delivered_meshes(state, mesh_directories, execution):
+    """Check final constant meshes without depending on solver startup inputs."""
+    case = Path(state["case_dir"]).resolve()
+    metadata = safe_case_path(case, "", ".foamagent")
+    metadata.mkdir(exist_ok=True)
+    inspection = Path(tempfile.mkdtemp(prefix="mesh-check-", dir=metadata))
+    writer_stopped = True
+    try:
+        # Native checkMesh can write diagnostic cell, face and point sets.
+        shutil.copytree(case / 'constant', inspection / 'constant', symlinks=True,
+                        ignore=shutil.ignore_patterns("sets"))
+        (inspection / 'system').mkdir()
+        (inspection / 'system/controlDict').write_text(
+            "FoamFile { version 2.0; format ascii; class dictionary; object controlDict; }\n"
+            "startFrom startTime; startTime 0; stopAt endTime; endTime 1; deltaT 1;\n"
+            "writeControl timeStep; writeInterval 1;\n")
+        runtime = runtime_openfoam_target(state["config"])
+        runner = _native_mesh_runners(state).get("utility_runner", run_openfoam_utility)
+        for region in mesh_directories:
+            check_native_mesh(str(case), state['config'].max_time_limit, runtime, runner, execution,
+                              region=region, inspection_case=inspection)
+    except HpcWorkflowStop as stop:
+        writer_stopped = stop.reason not in {'hpc_submission_unconfirmed', 'hpc_job_state_unconfirmed'}
+        raise
+    finally:
+        if writer_stopped and all(job.get('writer_stopped', True) for job in state.get('mesh_jobs', [])):
+            shutil.rmtree(inspection)
 
 
 def _native_mesh_runners(state):

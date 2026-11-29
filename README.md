@@ -1,6 +1,6 @@
 # Foam-Agent <a href="https://arxiv.org/abs/2505.04997"><img src="https://img.shields.io/badge/arXiv-2505.04997-b31b1b.svg" alt="Paper"></a>
 
-Foam-Agent automates OpenFOAM simulations from a natural language prompt or an existing case. Its agents plan the case, prepare meshes and input files, review them before execution, run locally or through Slurm, repair errors, and optionally visualize results.
+Foam-Agent automates OpenFOAM simulations from a natural language prompt or an existing case. Its agents plan the case, prepare meshes and input files, review them before execution, run locally or through Slurm, repair errors, and visually review the resulting physics. Additional presentation plots are optional.
 
 - **OpenFOAM targets:** Foundation v10 by default, with a separate native ESI/OpenCFD v2006 target.
 - **Tutorial retrieval:** FAISS indices provide references from the selected target's tutorials.

@@ -728,6 +728,17 @@ class RunCaseRequest(BaseModel):
     max_static_review_retries: Optional[int] = Field(
         default=None, ge=0, description="Static repair rounds shared by both initial stages (default 10); independent of max_loop",
     )
+    enable_visual_review: Optional[bool] = Field(
+        default=None, description="Review actual result images after successful execution (default enabled)",
+    )
+
+
+class VisualReviewSummary(BaseModel):
+    action: Literal["pass", "unresolved"]
+    summary: str
+    uncertainty: str = ""
+    evidence: list[str] = Field(default_factory=list)
+    required_verification: str | None = None
 
 
 class RunCaseResponse(BaseModel):
@@ -743,6 +754,7 @@ class RunCaseResponse(BaseModel):
     static_review: Optional[StaticReviewReport] = Field(
         default=None, description="Aggregated initial mesh/solver static reviews; not repeated after runtime repairs",
     )
+    visual_review: VisualReviewSummary | None = Field(default=None, description="Final visual verdict, evidence and uncertainty")
 
 def _run_case(request: RunCaseRequest, notify) -> RunCaseResponse:
     try:
@@ -754,7 +766,7 @@ def _run_case(request: RunCaseRequest, notify) -> RunCaseResponse:
         config = deepcopy(global_config)
         config.case_dir = request.output_dir
         config.overwrite_case_dir = request.overwrite_output
-        for name in ("execution_mode", "input_writer_generation_mode", "max_static_review_retries"):
+        for name in ("execution_mode", "input_writer_generation_mode", "max_static_review_retries", "enable_visual_review"):
             value = getattr(request, name)
             if value is not None:
                 setattr(config, name, value)
@@ -778,6 +790,7 @@ def _run_case(request: RunCaseRequest, notify) -> RunCaseResponse:
         failed = result.get("workflow_status") == "failed" or bool(termination_reason)
         status = "partial_success" if result.get("workflow_status") == "partial_success" else ("failed" if failed else "success")
         notify('info', f"Existing-case workflow finished with status: {status}")
+        review = result.get("visual_review_report") or {}
         return RunCaseResponse(
             status=status,
             message=result.get("workflow_message"),
@@ -787,6 +800,7 @@ def _run_case(request: RunCaseRequest, notify) -> RunCaseResponse:
             errors=list(result.get("error_logs") or []),
             termination_reason=termination_reason,
             static_review=result.get("static_review_report"),
+            visual_review=VisualReviewSummary.model_validate(review) if review.get("action") in {"pass", "unresolved"} else None,
         )
     except Exception as e:
         notify('error', f"Failed to run existing case: {str(e)}")

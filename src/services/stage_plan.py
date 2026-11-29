@@ -1,5 +1,10 @@
 """Declared stage dependencies; no inferred commands or generated defaults."""
 import json
+import os
+import shlex
+import subprocess
+from copy import deepcopy
+from pathlib import Path
 
 from pydantic import ValidationError
 
@@ -17,6 +22,8 @@ OPERATION_CONTRACT = (
     "intermediate output to exist before its producer runs. Declare bootstrap dictionaries "
     "needed by native mesh backends too. Plan file creates/edits for missing required inputs. "
     "Solver operations always use executor script: there is no separate solver backend executor. "
+    "For parallel solver execution, retain physical initialization and reconstruct computed "
+    "fields into the case's regular time directories before delivery. "
     "Standard mesh utilities and operations on an existing polyMesh also use script. "
     "Executor backend only describes the native generation/conversion/checking already performed "
     "by gmsh_mesh or custom_mesh with a selected .msh source; it cannot run arbitrary commands. "
@@ -204,6 +211,35 @@ def render_stage_script(operations):
     return '#!/bin/bash\nset -e\nset -o pipefail\n' + '\n'.join(commands) + '\n'
 
 
+def _same_script_program(actual, approved):
+    if actual == approved:
+        return True
+    program = approved.rstrip('\n')
+    if actual.rstrip('\n') != program or not program or program.endswith('\\'):
+        return False
+    first = program.splitlines()[0]
+    if first.startswith('#!'):
+        try:
+            interpreter = shlex.split(first[2:])
+        except ValueError:
+            return False
+        if interpreter and Path(interpreter[0]).name == 'env':
+            interpreter = interpreter[1:]
+        if not interpreter or Path(interpreter[0]).name not in {'bash', 'sh'}:
+            return False
+    # Parse only, with no user startup files/functions. An unterminated here-doc
+    # may parse successfully but warn, and its final newline is payload data.
+    try:
+        parsed = subprocess.run(
+            ['bash', '--noprofile', '--norc', '-n'], input=program,
+            text=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            env={'PATH': os.defpath, 'BASH_ENV': '/dev/null', 'ENV': '/dev/null'},
+            timeout=5, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return parsed.returncode == 0 and not parsed.stderr
+
+
 def check_stage_script(case_dir, operations, stage):
     """Require the executed file to contain the approved program or its wrapper."""
     name = {'mesh': 'Allmesh', 'solver': 'Allrun'}[stage]
@@ -212,7 +248,9 @@ def check_stage_script(case_dir, operations, stage):
         return [{'file': name, 'error_content': f'The declared {stage} execution script is missing.'}]
     expected = render_stage_script(operations)
     body = '\n'.join(script_commands(operations))
-    if path.read_text() not in (expected, body):
+    with path.open(encoding='utf-8', newline='') as stream:
+        actual = stream.read()
+    if not any(_same_script_program(actual, approved) for approved in (expected, body)):
         return [{'file': 'stage_plan', 'error_content':
                  f'{name} differs from the approved {stage} operations. Reconcile the complete '
                  'literal script plan, including retained setup and content, before execution.'}]
@@ -223,7 +261,11 @@ def stage_outcome(state, stage, result):
     """Attach the native outcome to this stage's latest diagnostic attempt."""
     history = list(state[stage + '_review_history'])
     if history and history[-1]['outcome'] is None:
-        history[-1] = {**history[-1], 'outcome': result}
+        # This result follows the review's proposed repair. Keep its actual
+        # inputs separate from those that produced the error before that review.
+        outcome = deepcopy({**result, 'input_changes': state.get('last_repair'),
+                            'operations': state.get(stage + '_operations', [])})
+        history[-1] = {**history[-1], 'outcome': outcome}
     return {stage + '_review_history': history}
 
 
@@ -249,9 +291,9 @@ def resolve_file_tasks(creates, changes, replacements=()):
         resolved[(case_file_key(path), task['stage'])] = dict(task)
     for task in changes:
         path = safe_case_relative_from_text(task['file'])
-        resolved[(case_file_key(path), task['stage'])] = dict(
+        resolved[(case_file_key(path), task['stage'])] = dict(task,
             folder_name='' if path.parent.as_posix() == '.' else path.parent.as_posix(),
-            file_name=path.name, stage=task['stage'], action='modify', changes=task['changes'])
+            file_name=path.name, action='modify')
     seen = set()
     for task in replacements:
         path = safe_case_relative_path(task['folder_name'], task['file_name'])
@@ -266,7 +308,10 @@ def resolve_file_tasks(creates, changes, replacements=()):
         if task['action'] == 'create':
             creates.append(task)
         elif task['action'] == 'modify':
-            changes.append(dict(file=path, stage=stage, changes=task['changes']))
+            change = dict(file=path, stage=stage, changes=task['changes'])
+            if task.get('reference_file') is not None:
+                change['reference_file'] = task['reference_file']
+            changes.append(change)
         else:
             raise ValueError(f'Unknown file task action: {task["action"]}')
     return creates, changes
@@ -280,7 +325,9 @@ def check_file_targets(case_dir, targets):
         target = safe_case_path(case_dir, str(path.parent), path.name) if case_dir is not None else None
         if (target is not None and target.is_dir()) or any(path in other.parents for other in paths):
             errors.append({'file': path.as_posix(), 'error_content':
-                           'Declared file task targets a directory. Declare individual file paths.'})
+                           ('Declared path is a directory; file tasks and operation required_inputs require individual file paths. '
+                           'Correct the owning file task or operation required_inputs. '
+                           'Cancelling a pending file task does not change an operation dependency.')})
         elif target is not None:
             from utils import validate_case_text_target
             validate_case_text_target(target)

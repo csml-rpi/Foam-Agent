@@ -245,29 +245,34 @@ def _input_paths(case_dir: str, *, protected_inputs=()) -> tuple[Path, list[Path
     return root, paths, omitted
 
 
-def case_input_fingerprint(case_dir: str, *, protected_inputs=()) -> str | None:
-    """Hash complete input payloads, excluding run artifacts and gzip metadata.
-
-    Unknown or linked inputs cannot prove equality; leave those trials uncached.
-    """
-    if not case_dir:
-        return None
-    try:
-        root, paths, omitted = _input_paths(case_dir, protected_inputs=protected_inputs)
-        if omitted:
-            return None
-        digests = {}
-        for path in paths:
-            if path.is_symlink() or not path.is_file():
-                return None
-            digest = hashlib.sha256()
+def case_input_digests(case_dir: str, *, protected_inputs=()):
+    """Return full payload digests and paths that could not be compared."""
+    root, paths, omitted = _input_paths(case_dir, protected_inputs=protected_inputs)
+    digests = {}
+    for path in paths:
+        name = path.relative_to(root).as_posix()
+        if path.is_symlink() or not path.is_file():
+            omitted[name] = "Input is linked or non-regular"
+            continue
+        digest = hashlib.sha256()
+        try:
             opener = gzip.open if path.suffix == '.gz' else open
             with opener(path, "rb") as handle:
                 for chunk in iter(lambda: handle.read(1024 * 1024), b""):
                     digest.update(chunk)
-            digests[path.relative_to(root).as_posix()] = digest.hexdigest()
-        return hashlib.sha256(json.dumps(digests, sort_keys=True).encode()).hexdigest()
-    except (OSError, ValueError, EOFError, zlib.error):
+        except (OSError, EOFError, zlib.error) as error:
+            omitted[name] = str(error)
+            continue
+        digests[name] = digest.hexdigest()
+    return digests, omitted
+
+
+def case_input_fingerprint(case_dir: str, *, protected_inputs=()) -> str | None:
+    """Identify a complete input tree, excluding run artifacts and gzip metadata."""
+    try:
+        digests, omitted = case_input_digests(case_dir, protected_inputs=protected_inputs)
+        return None if omitted else hashlib.sha256(json.dumps(digests, sort_keys=True).encode()).hexdigest()
+    except (OSError, ValueError):
         return None
 
 

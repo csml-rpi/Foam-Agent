@@ -26,6 +26,14 @@ def solver_planner_node(state):
         + f"\n<cross_stage_request>{state.get('cross_stage_request')}</cross_stage_request>"
         + f"\n<mesh_boundary_plan>{state.get('mesh_boundary_plan') or []}</mesh_boundary_plan>"
         + f"\n<mesh_reference_source>{state['mesh_reference']['case']}</mesh_reference_source>"
+        + "\nThe actual mesh and mesh execution above are the completed handoff, not just "
+          "a proposal. Compare an earlier cross-stage mesh request with those results "
+          "before repeating it. If it is already satisfied, retain compatible physical "
+          "inputs and plan the solver rerun; do not resubmit the same mesh work. A numerical "
+          "verification request does not by itself call for a different physical model. "
+          "Generated polyMesh directories are mesh outputs, never editable input-file tasks. "
+          "Any further mesh task needs a concrete remaining discrepancy and individual "
+          "input dictionary or script paths."
     )
     preparation = prepare_solver_context({**state, "user_requirement": planning_requirement})
     dir_counts_str = preparation.pop("dir_counts_str")
@@ -64,6 +72,7 @@ def solver_planner_node(state):
             dir_counts_str,
             llm_service=state.get("llm_service"),
             openfoam_target=generation_convention(state["config"]),
+            case_dir=state["case_dir"],
         )
         subtasks = [task.model_dump() for task in plan.subtasks]
         creates, changes = resolve_file_tasks(

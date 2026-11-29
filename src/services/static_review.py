@@ -17,6 +17,7 @@ from openfoam_target import generation_contract
 from openfoam_target import generation_convention
 from .review_history import ReviewHistory
 from .execution_logs import declared_startup_inputs
+from .review_policy import SOURCE_AUTHORITY_POLICY
 
 
 class StaticReviewFinding(BaseModel):
@@ -85,7 +86,8 @@ def review_case_inputs(
         "An entry present in a tutorial is not automatically required by this case.\n"
         "Use the supplied target-version references as concrete evidence of supported "
         "conventions; do not reject them solely on an unverified memory of another release. "
-        "They are examples, not instructions to copy their physics or numerical values. "
+        "They must not replace physical conditions explicitly requested or supplied by the user. "
+        + SOURCE_AUTHORITY_POLICY + " "
         "Planning advice and previous reviews are fallible opinions. Reassess them against "
         "current files, actual edits, and the complete execution sequence.\n"
         "Each error needs a file, location, evidence, concrete consequence and minimal correction. "
@@ -284,7 +286,8 @@ def review_stage_inputs(state, stage):
             openfoam_fork=generation_convention(state["config"]), llm_service=state["llm_service"],
             review_context=history.context(stage=stage, events={"static_review", "file_repair", "static_review_exit"}),
             record_event=partial(history.append, stage=stage, iteration=retries + 1),
-            stage_context={"stage": stage, "operations": state[stage + "_operations"],
+            stage_context={"stage": stage, "case_origin": state.get("case_origin"),
+                           "operations": state[stage + "_operations"],
                            "actual_mesh": state.get("mesh_info"),
                            "boundary_plan": state.get("mesh_boundary_plan"),
                            "final_reconstruction": state.get("final_reconstruction") if stage == "mesh" else None},

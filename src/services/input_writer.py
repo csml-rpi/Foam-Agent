@@ -17,6 +17,7 @@ from .stage_plan import script_commands, render_stage_script, check_file_targets
 from .case_inputs import format_case_inputs, read_case_inputs
 from .execution_logs import declared_startup_inputs
 from .solver_execution import read_case_application
+from .reference_inputs import exact_reference_inputs
 from .case_paths import (
     CasePathSafetyError,
     safe_case_path,
@@ -225,6 +226,37 @@ def initial_write(
     generation_contract = _generation_contract(openfoam_fork)
     advice = similar_case_advice.model_dump() if hasattr(similar_case_advice, "model_dump") else similar_case_advice
     pre_solver_steps = advice.get("pre_solver_steps", []) if operations is None and isinstance(advice, dict) else []
+    copied_reference_files = {}
+    copy_errors = []
+    file_advices = advice.get('per_file', []) if isinstance(advice, dict) else []
+    script_name = 'Allmesh' if allrun_phase == 'mesh' else 'Allrun'
+    copy_targets = {(task['folder_name'].strip('/.'), case_file_key(task['file_name'])) for task in subtasks
+        if not (task['folder_name'] in ('', '.') and task['file_name'] == script_name and operations is not None)
+        and not (reuse_generated_dir and resolve_case_file(safe_case_path(
+            reuse_generated_dir, task['folder_name'], task['file_name'])).is_file())}
+    copy_advices = [item for item in file_advices if item.get('classification') == 'copy'
+        and (item.get('folder_name', '').strip('/.'), case_file_key(item.get('file_name', ''))) in copy_targets]
+    if copy_advices:
+        try:
+            sources = {}
+            for task in subtasks:
+                destination = safe_case_relative_path(task['folder_name'], task['file_name']).as_posix()
+                if task['folder_name'] in ('', '.') and task['file_name'] == script_name and operations is not None:
+                    continue  # Approved operation plans own their rendered script.
+                choices = [item for item in copy_advices
+                    if item.get('folder_name', '').strip('/.') == task['folder_name'].strip('/.')
+                    and case_file_key(item.get('file_name', '')) == case_file_key(task['file_name'])]
+                if not choices:
+                    continue
+                if len(choices) != 1 or choices[0].get('delta'):
+                    raise ValueError(f'A copy task requires one unmodified reference instruction: {destination}')
+                sources[destination] = choices[0].get('reference_file') or destination
+            copied_reference_files = exact_reference_inputs(tutorial_reference, sources)
+        except ValueError as error:
+            copy_errors.append({'file': 'reference_copy', 'error_content': str(error)})
+    if copy_errors:
+        return {'dir_structure': {}, 'foamfiles': FoamPydantic(list_foamfile=[]),
+                'written_files': [], 'updated_files': [], 'error_logs': copy_errors}
     INITIAL_WRITE_SYSTEM_PROMPT = (
         "You are an expert in OpenFOAM simulation and numerical modeling."
         "Your task is to generate a complete and functional file named: <file_name>{file_name}</file_name> within the <folder_name>{folder_name}</folder_name> directory. "
@@ -331,6 +363,12 @@ def initial_write(
                     folder_name=folder_name,
                     content=content,
                 )
+        relative = safe_case_relative_path(folder_name, file_name).as_posix()
+        if relative in copied_reference_files:
+            content = copied_reference_files[relative]
+            actual = save_case_text(file_path, content)
+            print(f"Copied complete selected reference file: {relative}")
+            return FoamfilePydantic(file_name=actual.name, folder_name=folder_name, content=content)
         code_user_prompt, code_system_prompt = _build_prompts(file_name, folder_name, written_files_ctx)
         code_user_prompt += f"\n<file_task>{subtask.get('changes', '')}</file_task>"
         if operations is not None:
@@ -809,7 +847,12 @@ def rewrite_files(
             + '. The supplied solver selection is retained; it was not inferred from this dictionary.'}
     generation_contract = _generation_contract(openfoam_fork)
     if rewrite_plan is not None:
-        plan_instruction = "Follow rewrite_plan strictly: only modify its target_files and apply only the requested changes. "
+        plan_instruction = (
+            "Follow the explicit rewrite plan. Return the complete content for each target you fulfill, "
+            "even if its existing content already matches the requested state. In that case return the "
+            "existing content verbatim so the workflow can record completion of the task. Only omit "
+            "a target if the requested state cannot be satisfied. Do not add unplanned files or edits. "
+        )
     elif error_logs:
         plan_instruction = (
             "Return only changed or added files that address the latest runtime failure. "
@@ -833,7 +876,7 @@ def rewrite_files(
         "do not reinterpret the constraint or stop just because this one proposal is unusable. "
         "Optional diagnostics and questions requiring execution are not file-change requests. "
         "Use the supplied target-version references to check compatibility; their defaults "
-        "are not additional user requirements. Return an empty file list when no justified correction remains. "
+        "are not additional user requirements. "
         "Changes explicitly requested by the user are allowed; preserve every other existing "
         "physical condition unless the plan explicitly requires a technical correction. "
         + plan_instruction
@@ -860,15 +903,19 @@ def rewrite_files(
     )
 
     allowed_files: set[str] = set()
+    copy_sources: dict[str, str] = {}
     if isinstance(rewrite_plan, dict):
         for item in rewrite_plan.get("target_files", []):
             file_path = item.get("file") if isinstance(item, dict) else None
             if not file_path:
                 continue
             try:
-                allowed_files.add(safe_case_relative_from_text(file_path).as_posix())
+                target = safe_case_relative_from_text(file_path).as_posix()
             except CasePathSafetyError as exc:
                 raise ValueError(f"Unsafe rewrite target in plan: {file_path!r}") from exc
+            allowed_files.add(target)
+            if item.get('reference_file') is not None:
+                copy_sources[target] = item['reference_file']
     if rewrite_plan is not None and not allowed_files:
         print("Warning: rewrite_plan.target_files is empty; no files to rewrite, leaving case unchanged.")
         return {
@@ -885,22 +932,41 @@ def rewrite_files(
         raise ValueError("Duplicate plain/gzip representations of a rewrite target")
 
     target_errors = check_file_targets(case_dir, allowed_files)
+    copied_inputs = {}
+    if not target_errors and copy_sources:
+        try:
+            if any(case_file_key(target) in {'Allrun', 'Allmesh'} for target in copy_sources):
+                raise ValueError('Stage scripts must be rendered from their approved operations')
+            copied_inputs = exact_reference_inputs(tutorial_reference, copy_sources)
+        except ValueError as error:
+            target_errors = [{'file': 'reference_copy', 'error_content': str(error)}]
     if target_errors:
         return {'dir_structure': dir_structure, 'foamfiles': foamfiles,
                 'error_logs': target_errors, 'written_files': [], 'updated_files': [],
                 'file_diffs': [], 'rewrite_plan': rewrite_plan}
 
-    llm_client = get_llm_service(llm_service, config)
     script_name = 'Allmesh' if script_phase == 'mesh' else 'Allrun'
     script_requested = script_name in allowed_files
-    other_targets = allowed_files - {script_name}
+    generate = rewrite_plan is None or bool(allowed_files - {script_name} - copied_inputs.keys())
+    llm_client = get_llm_service(llm_service, config) if generate or script_requested else None
+    if copied_inputs:
+        rewrite_system_prompt += f" The Writer transfers {list(copied_inputs)} directly. Omit those files from the response."
     response = (
         llm_client.invoke(
             rewrite_user_prompt,
             rewrite_system_prompt + (f" {script_name} is handled separately: do not return it." if script_requested else ""),
             pydantic_obj=FoamPydantic,
-        ) if not script_requested or other_targets else FoamPydantic(list_foamfile=[])
+        ) if generate else FoamPydantic(list_foamfile=[])
     )
+    if copied_inputs:
+        copied_keys = {case_file_key(target) for target in copied_inputs}
+        retained = [entry for entry in response.list_foamfile if case_file_key(
+            safe_case_relative_path(entry.folder_name, entry.file_name)) not in copied_keys]
+        for target, body in copied_inputs.items():
+            path = safe_case_relative_from_text(target)
+            retained.append(FoamfilePydantic(file_name=path.name,
+                folder_name='' if path.parent.as_posix() == '.' else path.parent.as_posix(), content=body))
+        response = FoamPydantic(list_foamfile=retained)
     script_requested |= any(
         f.file_name == script_name and f.folder_name in ("", ".")
         and (rewrite_plan is None or script_name in allowed_files)

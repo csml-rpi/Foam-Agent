@@ -5,15 +5,18 @@ from pathlib import Path
 from utils import scan_case_directory, load_case_files
 from services.input_writer import initial_write, build_allrun, rewrite_files
 from services.case_paths import safe_case_relative_path
-from services.stage_plan import check_stage_operations, check_stage_inputs, check_stage_script, stage_outcome, pending_file_creates, unwritten_file_errors
+from services.stage_plan import check_stage_operations, check_stage_inputs, check_stage_script, stage_outcome, pending_file_creates, unwritten_file_errors, check_file_targets
 from services.review_history import ReviewHistory
 from services.case_inputs import read_case_inputs, canonical_input_protections, format_case_inputs
 from services.case_workspace import CaseWorkspace
 from services.static_review import finish_static_repair
 from translation.esi_translator import convert_case_to_esi_if_needed
 from openfoam_target import database_path_for_config, generation_convention, uses_legacy_esi_translation
-from services.execution_logs import declared_startup_inputs, check_execution_outputs, check_diagnostic_outputs, diagnostic_outputs
+from services.execution_logs import declared_startup_inputs, check_execution_outputs, diagnostic_outputs
 from services.run_hpc import hpc_execution_outputs
+from services.visual_review import finish_unapplied_visual_repair
+
+_REPAIR_NOT_APPLIED = "repair_not_applied"
 
 def input_writer_node(state):
     """Edit clean inputs, then expose those inputs to review and execution."""
@@ -23,7 +26,7 @@ def input_writer_node(state):
     targets.extend(task['file'] for task in (state.get('rewrite_plan') or {}).get('target_files', []))
     protected = canonical_input_protections(state.get('case_input_source_dir'),
                                             declared_startup_inputs(state['solver_operations']))
-    errors = check_diagnostic_outputs(state['case_dir'], [*targets, *protected])
+    errors = check_file_targets(state['case_dir'], [*targets, *protected])
     if not errors:
         outputs = hpc_execution_outputs('solver') if state.get('requires_hpc') else ['Allrun.out', 'Allrun.err']
         errors = check_execution_outputs(outputs, protected)
@@ -35,13 +38,16 @@ def input_writer_node(state):
                 and not check_stage_script(state['case_dir'], state['solver_operations'], 'solver')):
             out.update(error_logs=state['error_logs'], workflow_status='failed',
                        termination_reason='repair_made_no_progress')
-        return out
+        return finish_unapplied_visual_repair(original, out)
     if state.get("case_input_source_dir"):
         CaseWorkspace(state['case_dir'], state['case_input_source_dir']).retain_startup_inputs(
             declared_startup_inputs(state['solver_operations']))
         state = {**state, "case_dir": state["case_input_source_dir"],
                  "case_import_report_dir": original.get("case_import_report_dir") or str(Path(original["case_dir"]) / ".foamagent")}
     out = _write_solver_inputs(state)
+    out = finish_unapplied_visual_repair(original, out)
+    if out.get("termination_reason") == "visual_review_repair_unavailable":
+        return out
     if out.get("error_logs"):
         outcome = {"executed": False, "error_logs": out["error_logs"]}
         out.update(solver_execution=outcome, **stage_outcome(original, "solver", outcome))
@@ -105,9 +111,7 @@ def _write_solver_inputs(state):
     if (state.get('repair_source') != 'static_review' and state.get('error_logs')
             and not out.get('updated_files') and not state.get('repairing_mesh')
             and not state['solver_script_dirty'] and not _preflight_plan_repaired(state)):
-        out.update(error_logs=state['error_logs'] + out.get('error_logs', []), workflow_status='failed',
-            termination_reason='repair_made_no_progress',
-            workflow_message='Repair made no file changes; execution was not started.')
+        return _unapplied_repair(state, out)
     if out.get("error_logs"):
         return out
     script_written = created_allrun or 'Allrun' in out.get('written_files', [])
@@ -120,6 +124,23 @@ def _write_solver_inputs(state):
     return out
 
 
+def _unapplied_repair(state, result):
+    errors = [*state['error_logs'], *result.get('error_logs', [])]
+    targets = (state.get('rewrite_plan') or {}).get('target_files', [])
+    reconsidered = any(isinstance(error, dict) and error.get('code') == _REPAIR_NOT_APPLIED
+                       for error in state['error_logs'])
+    if state.get('repair_source') == 'runtime' and targets and not reconsidered:
+        paths = ', '.join(task['file'] for task in targets)
+        errors.append({'file': 'input_writer', 'code': _REPAIR_NOT_APPLIED,
+                       'error_content': f'The Writer applied no changes to the requested targets ({paths}). '
+                                        'No solver run followed. Reconcile the original failure with the '
+                                        'actual current inputs and pending tasks before proposing another edit.'})
+        return {**result, 'error_logs': errors, 'workflow_status': 'running', 'termination_reason': None}
+    return {**result, 'error_logs': errors, 'workflow_status': 'failed',
+            'termination_reason': 'repair_made_no_progress',
+            'workflow_message': 'Repair made no file changes; execution was not started.'}
+
+
 def _preflight_repair_made_no_progress(state):
     return (state['input_writer_mode'] == 'rewrite'
             and not (state.get('rewrite_plan') or {}).get('target_files') and state.get('error_logs')
@@ -128,12 +149,12 @@ def _preflight_repair_made_no_progress(state):
 
 
 def _preflight_plan_repaired(state):
-    """A proven operation/dependency correction can resolve preflight without file edits."""
+    """A proven operation, dependency or task correction can resolve preflight."""
     plan = state.get('rewrite_plan') or {}
     if plan.get('execution_plan_repaired') and not check_stage_operations(state['solver_operations'], 'solver'):
         return True
     outputs = (hpc_execution_outputs('solver') if state.get('requires_hpc') else ['Allrun.out', 'Allrun.err']) + diagnostic_outputs(state['case_dir'])
-    return bool(plan.get('dependencies_changed')) and not check_stage_inputs(
+    return bool(plan.get('dependencies_changed') or plan.get('cancelled_tasks')) and not check_stage_inputs(
         state['case_dir'], state['solver_operations'], 'solver') and not check_execution_outputs(
         outputs, canonical_input_protections(state.get('case_input_source_dir'),
                                              declared_startup_inputs(state['solver_operations'])))

@@ -21,6 +21,9 @@ class Config:
     recursion_limit: int | None = None
     execution_mode: str = "careful"
     max_static_review_retries: int = 10  # Shared by both initial stage reviews
+    enable_visual_review: bool = True
+    max_visual_review_reruns: int = 3
+    max_visual_review_observations: int = 6  # Per successfully executed result
     # Input writer generation mode:
     # - "sequential_dependency": generate files sequentially; use already-generated files as context to enforce consistency.
     # - "parallel_no_context": generate files in parallel without cross-file context (faster, may need more reviewer iterations).
@@ -72,7 +75,8 @@ class Config:
         # one node; its longest repair route visits meshing planner, backend,
         # solver planner, writer and static review (five nodes per shared retry).
         static_steps = 5 * self.max_static_review_retries + 1 if self.static_review_enabled else 0
-        return self.recursion_limit + static_steps
+        visual_steps = 7 * self.max_visual_review_reruns + 1 if self.enable_visual_review else 0
+        return self.recursion_limit + static_steps + visual_steps + 1  # Result delivery
 
     def __post_init__(self) -> None:
         """Load config overrides from environment variables.
@@ -93,6 +97,8 @@ class Config:
             raise ValueError("input_writer_generation_mode must be sequential_dependency or parallel_no_context.")
         if not isinstance(self.max_static_review_retries, int) or self.max_static_review_retries < 0:
             raise ValueError("max_static_review_retries must be a non-negative integer.")
+        if self.max_visual_review_reruns < 0 or self.max_visual_review_observations < 1:
+            raise ValueError("Visual review requires non-negative reruns and at least one observation.")
 
         def _env_nonempty(key: str) -> str | None:
             v = os.getenv(key)

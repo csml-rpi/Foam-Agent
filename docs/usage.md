@@ -216,14 +216,73 @@ result field created or rewritten during this attempt, including time zero.
 
 Generated and imported cases share runtime repair: Mesh/Solver Reviewers diagnose
 current errors and logs, Writer edits inputs, and mesh repairs return to Meshing Planner.
+Solver and reference selection use the original requirement and observed mesh
+context. Mesh planning can inspect installed dictionaries named by native
+`-dict` arguments. Writer can copy complete, compatible reference inputs.
+Reviewers can withdraw pending file tasks while preserving existing files.
 Repairs are bounded by retry/recursion limits; solver repairs also stop on no progress
-or repeated failed inputs, retaining diagnostics. Static repair follows the
+or repeated failed inputs, retaining diagnostics. An unapplied runtime file
+repair can return to the reviewer once before stopping. Proposed runtime stops
+are audited using the same evidence. Static repair follows the
 separate policy above. If planning cannot proceed, correct the reported inputs
 and start a new run.
 
-Request visualization in the prompt. If execution succeeds but visualization fails, the status is `partial_success`, the termination reason is `visualization_failed`, and the CLI exits nonzero. MCP `run_case` returns the execution result and visualization error separately.
+### Visual Review
+
+After successful local or HPC execution, the model inspects the result against
+the original requirement. It selects fields, views, physical locations and saved
+times, and can request native profiles, volume measurements, saved patch fluxes,
+reference input excerpts or scalar calculations. Temporary cases used for native
+observations are removed after measurement. The workflow retains the evidence
+and diagnostic logs.
+
+The review returns `pass`, `repair` or `unresolved`. The same model audits
+conclusions against the current images and measurements. Corrections use the
+existing mesh or solver repair path and are reviewed again after execution.
+The workflow saves the completed result and its source inputs before a rerun.
+When retaining a previous result, it stages the matching mesh, saved fields and
+source inputs before replacing the delivery. Unconfirmed HPC jobs can still be
+writing the case, so restoration waits for a confirmed stop.
+
+For numerical verification, an experiment declares the change, invariants and
+measurements before running. The workflow compares complete canonical and executed
+inputs for undeclared changes. A grid trial preserves the solver inputs; a time-step
+trial changes numerical clock and output controls. The review
+compares saved outputs at the same physical time and locations, with shared
+scales. It can use a declared interval to find a common saved time, or compare
+the latest converged states of a steady problem. An incomplete comparison
+or confounded comparison retains the baseline with an unresolved verdict. A pass
+cites current evidence from the selected result.
+
+Two grids show sensitivity. Three systematically refined grids can support a
+conditional order and grid convergence index when the runs are linked by verified
+grid-only trials, whole-region measurements are matched, and temporal and iterative
+errors are controlled. Measurements
+over boxes or scalar masks still provide sensitivity evidence. The original
+mesh, physics and resource constraints remain binding.
+
+Visual Review is enabled in both execution modes and requires an image-capable
+model. Disable it with `--no-visual_review`, `Config(enable_visual_review=False)`
+or `enable_visual_review=false` in MCP `run_case`. The defaults allow six
+observations per successful result and three visual reruns. Runtime error
+repairs use their separate `max_loop` allowance.
+
+The workflow delivers completed native results and requested presentation plots
+even when the advisory review is unresolved. Required or unclassified
+verification remains `partial_success` and returns a nonzero CLI exit.
+A restoration failure is a workflow failure. Requested plots can also fail
+independently with `visualization_failed`. MCP returns the visual verdict and
+plot errors separately.
+
+Find the latest verdict in `<case>/.foamagent/visual-review/final.json`.
+The same directory holds observation images and measurements, both model
+decisions, completed-run snapshots, and `study.json`.
 
 ## Custom Meshes
+
+The workflow uses native `checkMesh` on each active mesh after meshing or
+reconstruction, before passing it to the solver planner. The check covers mesh
+validity. Assess discretization sensitivity through a separate comparison.
 
 External meshes use Gmsh ASCII 2.2 format. Describe the boundary conditions in the prompt:
 

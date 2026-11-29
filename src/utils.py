@@ -5,7 +5,7 @@ import json
 import subprocess
 import os
 import signal
-from typing import Optional, Any, Type, TypedDict, List, Dict
+from typing import Optional, Any, Type, TypedDict, List, Dict, Callable
 from pydantic import BaseModel, Field
 from langchain.chat_models import init_chat_model
 from langchain_community.vectorstores import FAISS
@@ -165,6 +165,7 @@ class _CodexResponsesWrapper:
         account_id: Optional[str] = None,
         instructions: Optional[str] = None,
         stream: bool = False,
+        credentials: Callable[[], tuple[str, Optional[str]]] | None = None,
     ):
         self._token = token
         self._model = model
@@ -173,6 +174,7 @@ class _CodexResponsesWrapper:
         self._account_id = account_id
         self._instructions = instructions
         self._stream = stream
+        self._credentials = credentials
         # Token counting (best-effort). Exact tokenization may differ by model.
         # We default to a modern tokenizer; adjust if you need model-specific counting.
         try:
@@ -217,8 +219,18 @@ class _CodexResponsesWrapper:
         for m in messages:
             role = m.get("role")
             content = m.get("content", "")
-            # Responses API supports rich content; we use simple input_text.
-            out.append({"role": role, "content": [{"type": "input_text", "text": content}]})
+            if isinstance(content, str):
+                blocks = [{"type": "input_text", "text": content}]
+            else:
+                blocks = []
+                for block in content:
+                    if block["type"] == "text":
+                        blocks.append({"type": "input_text", "text": block["text"]})
+                    elif block["type"] == "image_url":
+                        blocks.append({"type": "input_image", "image_url": block["image_url"]["url"]})
+                    else:
+                        raise ValueError(f"Unsupported message block: {block['type']}")
+            out.append({"role": role, "content": blocks})
         return out
 
     @staticmethod
@@ -227,7 +239,8 @@ class _CodexResponsesWrapper:
         if not isinstance(resp_json, dict):
             return ""
         if resp_json.get("error") or resp_json.get("status") in {"failed", "incomplete"}:
-            raise RuntimeError(f"Responses failed: {resp_json.get('error') or resp_json.get('incomplete_details') or resp_json.get('status')}")
+            detail = resp_json.get('error') or resp_json.get('incomplete_details') or resp_json.get('status')
+            raise RuntimeError(f"Responses failed: {detail}")
         messages = [item for item in resp_json.get("output", [])
                     if isinstance(item, dict) and item.get("type") in {None, "message"}]
         phased = any(item.get("phase") for item in messages)
@@ -287,10 +300,19 @@ class _CodexResponsesWrapper:
                 break
             yield data
 
+    def _request_token(self):
+        """Read the current cache because the solver may run past token expiry."""
+        if self._credentials is None:
+            return self._token
+        token, account = self._credentials()
+        if account != self._account_id:
+            raise ValueError("The Codex account in the credential cache changed during this workflow.")
+        return token
+
     def invoke(self, messages, *, response_format: Optional[dict] = None):
         url = f"{self._base_url}/responses"
         headers = {
-            "Authorization": f"Bearer {self._token}",
+            "Authorization": f"Bearer {self._request_token()}",
             "Content-Type": "application/json",
             "Accept": "application/json" if not self._stream else "text/event-stream",
             "User-Agent": "Foam-Agent",
@@ -586,6 +608,7 @@ class LLMService:
                 base_url="https://chatgpt.com/backend-api/codex",
                 instructions=instructions,
                 stream=True,
+                credentials=self._load_codex_oauth,
             )
         elif self.model_provider.lower() == "ollama":
             from langchain_ollama import ChatOllama
@@ -692,10 +715,8 @@ class LLMService:
     def _is_retryable_transport_error(error: Exception) -> bool:
         """Recognise short-lived network failures from an LLM provider.
 
-        Only connection, timeout, TLS and proxy transport errors are retried.
-        HTTP response errors (for example authentication or invalid-request
-        errors) are deliberately left to the caller because retrying them
-        cannot make a malformed request valid.
+        Retry connection, TLS, timeout and interrupted-stream errors. HTTP and
+        provider response errors remain the caller's responsibility.
         """
         return isinstance(
             error,
@@ -703,6 +724,7 @@ class LLMService:
                 requests.exceptions.ConnectionError,
                 requests.exceptions.Timeout,
                 requests.exceptions.SSLError,
+                requests.exceptions.ChunkedEncodingError,
             ),
         )
 
@@ -771,7 +793,7 @@ class LLMService:
               user_prompt: str, 
               system_prompt: Optional[str] = None, 
               pydantic_obj: Optional[Type[BaseModel]] = None,
-              max_retries: int = 10) -> Any:
+              max_retries: int = 10, *, image_paths=()) -> Any:
         """
         Invoke the LLM with the given prompts and return the response.
         
@@ -795,6 +817,23 @@ class LLMService:
         prompt_tokens = 0
         for message in messages:
             prompt_tokens += self.llm.get_num_tokens(message["content"])
+
+        if image_paths:
+            import base64
+            from PIL import Image
+
+            blocks = [{"type": "text", "text": user_prompt}]
+            for image_path in image_paths:
+                path = Path(image_path)
+                with Image.open(path) as picture:
+                    mime = Image.MIME.get(picture.format)
+                    picture.verify()
+                if mime not in {"image/png", "image/jpeg", "image/webp"}:
+                    raise ValueError(f"Unsupported review image: {path}")
+                encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+                blocks.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}})
+            messages[-1]["content"] = blocks
+        # Token statistics estimate text only; image token costs are model-dependent.
         
         retry_count = 0
         transport_retry_count = 0
@@ -996,6 +1035,11 @@ class GraphState(TypedDict):
     # Routing decision cache
     requires_hpc: Optional[bool]
     requires_visualization: Optional[bool]
+    visual_review_report: Optional[dict]
+    visual_review_history: List[dict]
+    visual_review_reruns: int
+    visual_review_checkpoint: Optional[dict]
+    visual_review_study: Optional[dict]
     # HPC-related fields
     job_id: Optional[str]
     cluster_info: Optional[dict]
@@ -1014,6 +1058,7 @@ class GraphState(TypedDict):
     requires_input_writer: bool
     workflow_status: str
     visualization_error: Optional[str]
+    pyvista_visualization: Optional[dict]
     workflow_message: Optional[str]
     target_mismatch: bool
 

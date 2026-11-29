@@ -577,7 +577,8 @@ def run_stage_hpc(state, script, stage, timeout):
         submission_number += 1
         batch_copy = attempt / f"submit-{submission_number}.slurm"
         batch_copy.write_text(previous_script)
-        record = {"job_id": None, "script": str(batch_copy), "output": str(out), "error": str(err)}
+        record = {"job_id": None, "script": str(batch_copy), "output": str(out), "error": str(err),
+                  "writer_stopped": True}
         if job_info_dir is not None:
             record['job_info_dir'] = str(job_info_dir)
         state.setdefault(stage + "_jobs", []).append(record)
@@ -585,22 +586,30 @@ def run_stage_hpc(state, script, stage, timeout):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise HpcWorkflowStop('hpc_stage_timeout', 'Stage budget expired before Slurm submission', record)
+            record["writer_stopped"] = False
             submitted = run_simulation_hpc(str(batch_copy), timeout=min(remaining, 60))
         except HpcWorkflowStop as stop:
             record.update(status="submission_unknown" if stop.reason == 'hpc_submission_unconfirmed' else 'not_submitted',
-                          returncode=1, diagnostic=str(stop))
+                          returncode=1, diagnostic=str(stop),
+                          writer_stopped=stop.reason != 'hpc_submission_unconfirmed')
             stop.record = record
             raise
+        except Exception as error:
+            raise HpcWorkflowStop("hpc_submission_unconfirmed", str(error), record) from error
         record.update(job_id=submitted.job_id, status=submitted.status)
         if submitted.status == "submitted" and submitted.job_id:
             break
         record["returncode"] = 1
         if not submitted.status.startswith("failed:") or submitted.job_id:
             raise HpcWorkflowStop("hpc_submission_unconfirmed", "Submission result is not a confirmed rejection", record)
+        record["writer_stopped"] = True
         submission_error = submitted.status
         state["loop_count"] = state.get("loop_count", 0) + 1
 
-    status, ok, error = wait_for_job(submitted.job_id, max_wait_time=max(0, deadline - time.monotonic()))
+    try:
+        status, ok, error = wait_for_job(submitted.job_id, max_wait_time=max(0, deadline - time.monotonic()))
+    except Exception as exc:
+        status, ok, error = "UNKNOWN", False, str(exc)
     record["status"] = status
     if not ok:
         try:
@@ -609,11 +618,15 @@ def run_stage_hpc(state, script, stage, timeout):
             record["cancellation"] = {"returncode": cancelled.returncode, "stderr": cancelled.stderr}
         except Exception as exc:
             record["cancellation"] = {"error": str(exc)}
-        final_status, confirmed, confirmation_error = wait_for_job(submitted.job_id, max_wait_time=60, wait_interval=5)
+        try:
+            final_status, confirmed, confirmation_error = wait_for_job(submitted.job_id, max_wait_time=60, wait_interval=5)
+        except Exception as exc:
+            final_status, confirmed, confirmation_error = "UNKNOWN", False, str(exc)
         record.update(cancellation_status=final_status, cancellation_diagnostic=confirmation_error)
         if not confirmed:
             record.update(returncode=1, diagnostic=error)
             raise HpcWorkflowStop("hpc_job_state_unconfirmed", "Could not confirm that the Slurm job stopped; no further work will run", record)
+    record["writer_stopped"] = True
     try:
         code = int(marker.read_text().strip())
         executed = ok

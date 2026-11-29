@@ -23,6 +23,10 @@ def parse_args():
         help="Static repair rounds shared by initial mesh/solver reviews (default: 10), separate from max_loop."
     )
     parser.add_argument(
+        '--visual_review', action=argparse.BooleanOptionalAction, default=True,
+        help="Review actual result images after successful execution (default: enabled)."
+    )
+    parser.add_argument(
         '--openfoam_target',
         type=str,
         default=None,
@@ -117,6 +121,8 @@ def main():
     main_cmd = [sys.executable, "src/main.py", "--output_dir", args.output]
     main_cmd.extend(["--execution_mode", args.execution_mode,
                      "--max_static_review_retries", str(args.max_static_review_retries)])
+    if not args.visual_review:
+        main_cmd.append("--no-visual_review")
     if args.input_writer_generation_mode is not None:
         main_cmd.extend(["--input_writer_generation_mode", args.input_writer_generation_mode])
     if args.openfoam_target:
