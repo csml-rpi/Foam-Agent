@@ -795,7 +795,7 @@ def _run_case(request: RunCaseRequest, notify) -> RunCaseResponse:
             status=status,
             message=result.get("workflow_message"),
             visualization_error=result.get("visualization_error"),
-            case_dir=result.get("case_dir") or request.output_dir,
+            case_dir=result.get("delivered_case_dir") or result.get("case_dir") or request.output_dir,
             report_dir=result.get("case_import_report_dir"),
             errors=list(result.get("error_logs") or []),
             termination_reason=termination_reason,

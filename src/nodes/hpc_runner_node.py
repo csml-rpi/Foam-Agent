@@ -54,7 +54,7 @@ def _run_hpc(state):
         )
         errors.append({"file": "Allrun", "error_content": details.strip()})
     return {**stage_outcome(current, "solver", {"execution": result, "error_logs": errors}),
-            "solver_execution": {**result, "executed": True, "error_logs": errors},
+            "solver_execution": {**result, "error_logs": errors},
             "error_logs": errors, "solver_jobs": current.get("solver_jobs", []),
             "loop_count": current.get("loop_count", 0),
             "job_id": result.get("job_id"), "cluster_info": current.get("cluster_info"),

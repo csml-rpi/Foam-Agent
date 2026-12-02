@@ -14,10 +14,11 @@ from .review_history import ReviewHistory
 from .review_policy import CAUSAL_INTERVENTION_POLICY
 from .solver_execution import read_case_application
 from .visual_observation import ObservationRequest, observe_results, inspect_result_catalog as result_catalog
+from .result_delivery import publish_result
 from .visual_checkpoint import restore_visual_checkpoint
 from .solver_attempts import solver_attempt_contract
-from .structured_response import invoke_validated_response
-from .reference_inputs import reference_input_catalog, read_reference_inputs
+from .structured_response import invoke_validated_response, requirement_excerpt
+from .reference_inputs import uniform_initial_differences, reference_input_catalog, read_reference_inputs
 from .visual_study import (
     EvidenceRecord, VerificationPlan, ExperimentAssessment, GridAnalysisRequest,
     NumericalCheck, calculate_evidence,
@@ -28,156 +29,61 @@ from .visual_study import (
 from openfoam_target import runtime_openfoam_target
 
 
-MODEL_LAYER_POLICY = (
-    "Interpret base/reference properties and active closures at their native configuration "
-    "layers. A base property may parameterize a constitutive model, so different nominal "
-    "and effective values do not alone establish conflicting requirements. Establish the "
-    "actual relationship before declaring a conflict."
-)
+VISUAL_REVIEW_PROMPT = """Review the completed OpenFOAM run against the original requirement.
+State the acceptance scope. If the user requires verification for completion,
+quote the original clause in required_verification. Use null for advisory review.
 
+Choose measurements that can distinguish the requested behavior from plausible
+alternatives. Specify the field, component, region, physical location and time.
+Check units, boundary and initial conditions, and the limits of the sampling
+method. Use the catalog, actual inputs and compatible references to explain
+assumptions. In evidence, copy exact IDs from available_evidence_ids as separate strings. Put explanations and
+measured values in evidence_record. Cite a fresh image of the selected run.
 
-VISUAL_REVIEW_PROMPT = """Review a completed OpenFOAM run. Preserve the original
-physical requirements and distinguish setup compliance, observed behavior, and
-numerical verification. Native completion and a plausible image establish only
-part of the evidence.
+Inspect when more evidence could settle the question. Repair a demonstrated
+input defect through the owning stage. A plausible cause can be tested before it
+is established. When the observed behavior misses the requirement, compare
+effective settings to the corresponding selected reference entries, including
+units and applied scaling. When a compatible reference differs on an unspecified
+input, consider a controlled_comparison varying just that input. Predict an
+observable that distinguishes the hypotheses after initialization effects decay.
+A new controlled trial uses action=repair with repair, experiment and its measurements;
+inspect only reads existing runs. Supply each measurement's own physical time,
+including any optional field norm. Declare any input fields that preprocessing will rewrite
+in experiment.preprocessing_outputs before running the trial. Preserve the baseline and promote a candidate
+only on paired evidence. For a
+numerical trial, predeclare the
+change, quantities to compare, invariants and expected response. Preserve the
+user's physics, resource limits and any specified tolerance. Check that both
+runs can supply the requested observations at comparable locations and times.
+Use steady-state alignment only with convergence evidence for each run. Field
+comparisons depend on spatial coverage and reader precision. Two grids show
+sensitivity. An order or GCI estimate requires systematic refinement and
+controlled temporal and iterative errors.
 
-Define acceptance_scope once. Name the primary physical claim the user needs and
-the closest competing explanation. Before choosing a view, identify a measurable
-distinction and derive its expected direction, scale, location, or balance from
-the stated physics, realized inputs, or a compatible independent reference.
-Explain consequential assumptions. Avoid invented targets, tolerances and
-ambiguities. In required_verification, quote an exact original clause only if the
-user explicitly requires a verification result for completion. Ordinary requests
-to compute, report or plot are not verification requirements. Use null otherwise.
+For a pending experiment, assess the measured effect and explicitly select the
+result to deliver. A further trial starts from that selected simulation and its inputs.
+A pass or further trial requires complete paired evidence.
+If the inputs or measurements cannot support the comparison, retain the
+baseline and report the outstanding uncertainty. Prefer inspection to another
+run when it can answer the same question. Use the remaining budget only for a
+justified trial. Return unresolved if consequential evidence is unavailable.
+""" + CAUSAL_INTERVENTION_POLICY
 
-Inspect the highest-value evidence first:
-- Choose field, signed component, physical location and saved time from the actual
-  result catalog. Ask what each plausible explanation would predict at that location
-  or time, then measure where the predictions differ most. Compare with the
-  realized initial state when the claim concerns evolution. An evolved pattern
-  alone cannot distinguish mechanisms that predict similar qualitative changes.
-- For geometry, establish flow direction and measure where computational cells
-  exist. An uncolored slice (field=null) measures section bounds and area. Use
-  original cell profiles when interpolation could conceal gaps or reversals.
-- Use volume_mean, volume_integral or volume_rms for original cell values and
-  patch_sum for saved signed flux. Use volume_selection to measure a physical box
-  or a scalar-defined subset when a global value can hide the mechanism. Check
-  sampled volume and cell count. A varying mask can change support across runs.
-  Request calculations with action="inspect" for consequential arithmetic, cite
-  operand sources and units, and use calculations=[] for terminal decisions.
-- For cross-run observations use run_ids, matched coordinates and the same saved
-  physical times. If any time within a justified interval answers the same question,
-  predeclare a physical_time time_window and use time=null for all measurements.
-  The tool uses the latest time actually saved in every run within that interval.
-  Honor a task-specified exact time. For genuinely steady equations use
-  basis="steady_state" and time=null with separate convergence evidence. Same camera
-  and color limits aid comparison. Neither interpolated detail nor denser probes
-  add resolution. Use field_comparison for measured changes in a selected native
-  field and region or physical box. Whole vectors retain direction. Read both
-  sampling directions and their coverage. A local discrepancy or low overlap
-  does not identify its cause; the measurement includes mesh mapping effects.
-- Use the reference inputs only to interpret active implementation choices. Use
-  exact evidence IDs from available_evidence_ids in evidence for pass or repair.
-  Earlier evidence can support a continuing study. Cite a fresh image from
-  the selected run for a pass or from the current run for repair. Explain
-  observed facts and inferences in summary and evidence_record.
-  Previous diagnoses are fallible. Use a fresh current image before pass or repair.
-- When a requested mechanism is absent, identify what drives it. Inspect the
-  realized initial state, boundary driving, or active model and compare the
-  relevant inputs with a compatible native reference, if available. Unspecified
-  settings are implementation assumptions that can be revised with evidence.
-  If one missing enabling condition explains the result, test a single supported
-  change and measure an evolved response beyond the quantity directly prescribed.
-
-Choose the least costly action that could settle the target:
-- Inspect when a measurement could resolve uncertainty without edits.
-- Repair a demonstrated input defect with the smallest supported change. Say
-  what was wrong and how to verify the correction directly against the requirement
-  using the candidate's inputs and results. Assess the resulting behavior on the
-  new completed run. Use an experiment when the conclusion needs a measured effect.
-  Compare the proposed controls with the prepared controls and actual outcomes of
-  prior solver attempts. If the proposal reinstates a condition implicated in an
-  earlier failure, identify a further change that could alter that mechanism. If
-  the only difference concerns output, establish whether it changes the effective
-  integration or merely its reporting. Preserve the exact original requirement
-  and leave it unresolved when a feasible correction remains unsupported.
-- For an uncertain numerical intervention, attach an experiment. Predeclare one
-  controlled change, invariant physics and controls, primary measurement, local
-  evidence, predicted response and falsifier. Use a tolerance only if the task
-  supplies it or a justified engineering criterion applies; otherwise report
-  the measured magnitude and uncertainty. Check the baseline has the target and
-  that candidate start, end, step control, write cadence and output retention can
-  supply matching evidence. An adaptive run's last time may not recur. Declare
-  candidate_clock="fixed_step" only when the standard double-precision fixed-step
-  clock applies and execution neither changes it nor creates extra time folders.
-  Keep a feasible save schedule within the original requirements. File tasks and
-  operation_request must describe the same candidate. Declare each edited input
-  in target_files before the trial. Grid trials keep solver operations and settings
-  unchanged and edit only mesh inputs. Time trials change only numerical clock
-  controls in controlDict, with output scheduling changes if needed. Use
-  controlled_comparison for changes outside those scopes. Use repair_mesh with operation_request
-  for mesh work and repair_solver for changes without remeshing. The existing
-  Runner will execute the candidate. Keep operations null when the current
-  execution plan suffices.
-- When pending_experiment is set, use its automatically measured comparison.
-  Request a new observation only if it answers a question the existing evidence
-  cannot resolve. For pass or unresolved, fill experiment_assessment to identify
-  the result to deliver. A further repair always continues from the current
-  candidate if the paired evidence is complete and constraints hold. Put the
-  measured outcome and why another trial is justified in summary and uncertainty.
-  Its experiment_assessment may be null. For a final selection, explain the benefit
-  against mesh size and solver time when
-  available. A pass requires complete paired evidence and fresh images of the
-  selected run. If paired evidence is incomplete, select the baseline and
-  report unresolved.
-- For a grid study, respect the stated mesh and computational limits. Two grids
-  show sensitivity. Three systematically refined levels can support conditional
-  grid_analysis on matching whole-region volume measures linked by verified
-  grid-only trials. Mark temporal_and_iterative_controlled true only with evidence
-  for both and describe it. Use cell-selected measurements for sensitivity.
-  Cell count alone does not establish a comparable grid family.
-  Local refinement, discontinuities and adaptive timestep changes complicate the
-  inference. Never claim universal grid independence or experimental accuracy.
-- Plan trials using the current rerun_budget and any tighter limits stated in the
-  original requirement. Count only replacements against the workflow budget.
-  Before stopping an unfinished verification, check the remaining count and
-  whether a justified comparison still fits. For unresolved, use
-  unresolved_reason="rerun_budget_exhausted" only when remaining is zero. For
-  other barriers, use "no_supported_resolution" and identify the actual evidence
-  gap or constraint in the uncertainty.
-- Pass when evidence supports the established acceptance_scope. Explain why any
-  remaining uncertainty is immaterial to that scope. If consequential evidence
-  is missing, inspect, try a justified repair, or return unresolved. Preserve the
-  original scope even if a weaker claim would pass. Report what was established
-  and what remains open.
-
-Use only the structured response. Set unused optional objects to null and unused
-calculations to []. Missing data and exhausted budgets cannot justify a pass.
-""" + "\n" + MODEL_LAYER_POLICY + "\n" + CAUSAL_INTERVENTION_POLICY + "\n"
-
-VISUAL_DECISION_AUDIT_PROMPT = """Audit the proposed conclusion under the same policy and acceptance scope.
-Challenge the causal argument with counterevidence. Are measured facts distinct
-from assumptions? Could the observations discriminate competing explanations?
-For a proposed pass, check that the conclusion resolves the established scope
-and original requirement. If it relies on an optional question, keep that
-question optional. If it relies on a broad trend, check which distinct physical
-explanations remain compatible with the measurement and whether they matter.
-Reconstruct consequential signed claims from measurements and coordinates before
-agreeing with their labels. If an edit is proposed to improve a field, check that
-the proposed measurement would distinguish improvement from mere change.
-Check for missing consequential evidence, inappropriate convergence estimates,
-confounded experiments and unjustified candidate selection. Can both runs supply
-the planned physical times and comparable sampling support? Does a changed mask
-or coordinate support explain the measured effect? Challenge unnecessary
-edits. If a requested mechanism is absent, check whether unexamined references or
-inputs could identify a missing enabling condition within the task's constraints.
-Challenge unsupported rejection and unsupported acceptance. Do not add new
-physical requirements or demand universal validation. Retain a supported decision;
-otherwise inspect, propose a feasible justified change, or report unresolved.
-Check any claim that the last permitted trial has run against rerun_budget and
-the original requirement. A prior assessment is not a limit. If budget remains,
-distinguish a failed comparison from evidence that further trials cannot help.
-"""
+VISUAL_DECISION_AUDIT_PROMPT = """Check the proposed decision against the original
+requirement, current measurements and remaining budget. Verify the claimed
+sign, magnitude, units, spatial support and time alignment where relevant.
+For a trial, check the actual input changes and whether the measured effect
+supports choosing that run. Retain a supported conclusion or return a decision
+that identifies the evidence still needed. Before accepting no_supported_resolution
+with reruns available, inspect the referenced input if needed and evaluate the
+most plausible reversible single-change trial. Request it when it can distinguish
+the hypotheses within the user's constraints; otherwise explain the specific
+obstacle in uncertainty. Assess feasibility for the individual hypothesis, even if another
+part of the task still lacks evidence. A reversible diagnostic variation of an unspecified
+input can establish sensitivity without validating its reference value as the final
+physical setting. Carry out that comparison when it can resolve a relevant subquestion,
+and report separately which requirements remain unverified."""
 
 
 class VisualMeshRepair(SolverReviewDecision):
@@ -193,6 +99,15 @@ class VisualSolverRepair(SolverReviewDecision):
     operation_request: None = None
 
 
+class TrialBarrier(BaseModel):
+    candidate_input: str = Field(min_length=1, description="File path of the most relevant initialization difference")
+    reason: Literal["conflicts_with_requirement", "physically_incompatible", "unrelated_to_observation",
+                    "already_tested", "resource_limit", "measurement_unavailable"]
+    evidence: str = Field(min_length=1, description=(
+        "Explain specifically why varying this entry alone cannot usefully test a hypothesis. "
+        "A different unresolved requirement can remain open after the trial."))
+
+
 class VisualReviewStep(BaseModel):
     action: Literal["inspect", "pass", "repair", "unresolved"]
     summary: str = Field(min_length=1)
@@ -201,6 +116,9 @@ class VisualReviewStep(BaseModel):
     unresolved_reason: Literal["rerun_budget_exhausted", "no_supported_resolution"] | None = Field(
         default=None, description="For unresolved decisions only. Workflow rerun exhaustion requires rerun_budget.remaining=0. "
                                   "For other barriers, describe the evidence or user constraint in uncertainty.")
+    trial_barrier: TrialBarrier | None = Field(default=None, description=(
+        "When ending review with unused reruns, existing observations and measured reference input "
+        "differences, justify declining the most relevant untested comparison. Otherwise null."))
     observation: ObservationRequest | None
     calculations: list[NumericalCheck] = Field(default_factory=list, max_length=6,
         description="Unevaluated arithmetic requests, allowed only with action='inspect'. "
@@ -208,7 +126,7 @@ class VisualReviewStep(BaseModel):
     repair: VisualMeshRepair | VisualSolverRepair | None
     acceptance_scope: str | None = Field(default=None,
         description="Task-derived conclusions being assessed; null retains the existing scope")
-    required_verification: str | None = Field(default=None, min_length=1, max_length=1000,
+    required_verification: str | None = Field(min_length=1, max_length=1000,
         description="Exact original clause requiring a verification result for completion, or null for ordinary simulation")
     evidence_record: EvidenceRecord | None = None
     experiment: VerificationPlan | None = None
@@ -226,26 +144,35 @@ class VisualReviewStep(BaseModel):
             raise ValueError("Acceptance and correction require evidence")
         if (self.action == "unresolved") != (self.unresolved_reason is not None):
             raise ValueError("Unresolved decisions require unresolved_reason; use null for other actions")
-        if (self.action == "repair" and self.experiment_assessment is not None
-                and self.experiment_assessment.selected_run != "current"):
-            raise ValueError("Further repair edits the current run: select 'current' in experiment_assessment. "
-                             "To retain the baseline, use a terminal pass or unresolved decision instead.")
         if self.experiment is not None and self.action != "repair":
             raise ValueError("Only repair can schedule an experiment")
         if self.grid_analysis is not None and (self.action != "inspect" or self.observation is None or not self.observation.run_ids):
             raise ValueError("Grid analysis requires an inspect with matched run IDs")
+        if info.context is not None and self.required_verification is not None:
+            clause = requirement_excerpt(self.required_verification, info.context["original_requirement"])
+            if clause is None:
+                raise ValueError("required_verification must quote the original requirement verbatim; "
+                                 "correct the quotation if verification is required")
+            self.required_verification = clause
         if info.context is not None and self.action != "inspect":
             remaining = info.context["rerun_budget"]["remaining"]
             if self.unresolved_reason == "rerun_budget_exhausted" and remaining:
                 raise ValueError(f"The workflow still allows {remaining} rerun(s). Reconsider a supported trial "
                                  "or state the actual reason verification cannot be resolved.")
+            if self.unresolved_reason == "no_supported_resolution" and remaining and not self.uncertainty.strip():
+                raise ValueError("Explain what prevents a distinguishing observation or controlled trial "
+                                 "with the remaining budget, or propose that trial.")
+            differences = info.context.get("initialization_differences") or []
+            if (self.unresolved_reason == "no_supported_resolution" and remaining and differences
+                    and info.context.get("evidence_ids") and not self.experiment_assessment):
+                if not self.trial_barrier or self.trial_barrier.candidate_input not in {
+                        row["file"] for row in differences}:
+                    raise ValueError("Evaluate the strongest initialization_differences entry. Schedule a "
+                                     "controlled_comparison to test its effect, or identify that exact file "
+                                     "and the concrete obstacle in trial_barrier. Other unknowns may stay open.")
+            self.evidence = [entry.strip() for entry in self.evidence]
             current_id = info.context["current_run_id"]
             study = info.context["study"]
-            if self.action == "repair" and self.experiment_assessment is None and study.get("pending") is not None:
-                self.experiment_assessment = ExperimentAssessment(
-                    interpretation=self.summary, supporting_evidence=self.evidence[:12], contradicting_evidence=[],
-                    remaining_uncertainty=self.uncertainty, selected_run="current",
-                    selection_reason=self.repair.reason)
             selected = validate_experiment_selection(study, current_id,
                                                      self.experiment_assessment, action=self.action)
             if self.action in {"pass", "repair"}:
@@ -255,7 +182,9 @@ class VisualReviewStep(BaseModel):
                 if not any(evidence[key] == (selected or current_id) for key in self.evidence):
                     raise ValueError("Cite fresh visual evidence from the selected run")
             if self.experiment is not None:
-                validate_baseline_times(self.experiment, info.context["catalog"])
+                baseline_catalog = (next(run["catalog"] for run in study["runs"] if run["id"] == selected)
+                                    if selected and selected != current_id else info.context["catalog"])
+                validate_baseline_times(self.experiment, baseline_catalog)
         return self
 
 
@@ -282,11 +211,6 @@ def _request_step(client, prompt, system, images, label, record, *, schema, vali
     if step is None:
         raise ValueError("Invalid visual decision after one schema correction; see the round report")
     return step
-
-
-def _implementation_reference_context(state, max_bytes=64_000):
-    """Carry bounded selected input data across the planning/review boundary."""
-    return reference_input_catalog(state.get("tutorial_reference"), max_bytes)
 
 
 def _evidence_ids(study, history, turns, artifacts):
@@ -319,7 +243,7 @@ def review_visual_results(state):
               "evidence": [], "uncertainty": "", "observation": None, "repair": None}
     termination = "visual_review_unresolved"
     repairs = {}
-    study, current_id = None, None
+    study, current_id, selected_id = None, None, None
     reruns_used = state.get("visual_review_reruns", 0)
     rerun_budget = {"limit": config.max_visual_review_reruns, "used": reruns_used,
                     "remaining": max(0, config.max_visual_review_reruns - reruns_used)}
@@ -327,6 +251,8 @@ def review_visual_results(state):
         execution = state.get("solver_execution") or {}
         if not execution.get("executed") or execution.get("error_logs") or state.get("error_logs"):
             raise ValueError("Visual Review requires a successfully executed current result")
+        if not history:
+            publish_result(state, "run-001", review_status="pending")
         client = get_llm_service(state.get("llm_service"), config)
         protected = canonical_input_protections(
             state.get("case_input_source_dir"), declared_startup_inputs(state["solver_operations"]))
@@ -334,8 +260,12 @@ def review_visual_results(state):
         catalog = result_catalog(state["case_dir"])
         study, current_id = start_run(state.get("visual_review_study"), round_number, catalog,
                                       solver_seconds=execution.get("attempt_seconds"))
-        validation_context = {"study": study, "current_run_id": current_id, "catalog": catalog,
-                              "rerun_budget": rerun_budget}
+        differences = uniform_initial_differences(state.get("tutorial_reference"), files)
+        validation_context = {
+            "initialization_differences": differences,
+            "original_requirement": state["user_requirement"], "study": study,
+            "current_run_id": current_id, "catalog": catalog, "rerun_budget": rerun_budget,
+        }
         observation_kwargs = dict(protected_inputs=protected,
             source_input_dir=state.get("case_input_source_dir"), openfoam_target=runtime_openfoam_target(config))
         consumed = 0
@@ -344,16 +274,15 @@ def review_visual_results(state):
             baseline = next(r for r in study["runs"] if r["id"] == experiment["baseline"])
             experiment["actual_input_changes"] = changed_inputs(
                 baseline["checkpoint"]["directory"] + "/result", state["case_dir"], protected)
+            measurement = ObservationRequest.model_validate({**experiment["plan"]["measurements"],
+                "run_ids": [experiment["baseline"], "current"]})
+            observed = observe_runs(state, study, current_id, measurement,
+                f"{relative_dir}/experiment", observe_results, **observation_kwargs)
+            turns.append({"experiment_measurement": measurement.model_dump(), "observation": observed})
+            artifacts.extend(observed["artifacts"])
+            experiment["comparison"] = observed
             experiment["input_check"] = check_experiment_inputs(state, baseline, experiment, protected)
-            if config.max_visual_review_observations > 0:
-                measurement = ObservationRequest.model_validate({**experiment["plan"]["measurements"],
-                    "run_ids": [experiment["baseline"], "current"]})
-                observed = observe_runs(state, study, current_id, measurement,
-                    f"{relative_dir}/experiment", observe_results, **observation_kwargs)
-                turns.append({"experiment_measurement": measurement.model_dump(), "observation": observed})
-                artifacts.extend(observed["artifacts"])
-                experiment["comparison"] = observed
-                consumed = 1
+            consumed = 1
         context = {"original_requirement": state["user_requirement"], "rerun_budget": rerun_budget,
                    "case_inputs": format_case_inputs(files), "omitted_inputs": omitted,
                    "application": read_case_application(state["case_dir"],
@@ -363,8 +292,9 @@ def review_visual_results(state):
                    "solver_attempt_contract": solver_attempt_contract(config),
                    "runtime_evidence": journal.context(events={"run_started", "run_result", "file_repair"},
                                                        stage="solver", max_bytes=32_000),
+                   "initialization_differences": differences,
                    "planning_assumptions": state.get("similar_case_advice"),
-                   "implementation_reference": _implementation_reference_context(state),
+                   "implementation_reference": reference_input_catalog(state.get("tutorial_reference")),
                    "mesh_boundary_plan": state.get("mesh_boundary_plan"),
                    "previous_reviews": history[-2:], "last_applied_changes": state.get("last_repair")}
         for index in range(consumed, config.max_visual_review_observations + 1):
@@ -380,37 +310,27 @@ def review_visual_results(state):
             context.update(study_context(study, current_id),
                 acceptance_scope=study.get("acceptance_scope", state["user_requirement"]),
                 required_verification=study.get("required_verification"))
-            prompt = json.dumps({**context, "current_observations": turns,
-                                 "current_result_status": "native execution completed after the last applied changes",
-                                 "current_image_count": current_image_count, "allowed_actions": allowed,
-                                 "available_evidence_ids": evidence_ids,
-                                 "remaining_observations": config.max_visual_review_observations - index},
-                                ensure_ascii=False)
+            decision_context = {**context, "current_observations": list(turns),
+                                "current_result_status": "native execution completed after the last applied changes",
+                                "current_image_count": current_image_count, "allowed_actions": allowed,
+                                "available_evidence_ids": evidence_ids,
+                                "remaining_observations": config.max_visual_review_observations - index}
             system = VISUAL_REVIEW_PROMPT
             if not current_image_count and index < config.max_visual_review_observations:
-                system += ("\nCURRENT PHASE: inspect the already completed current run. "
-                           "Previous reviews describe earlier runs; the last applied edit is not "
-                           "waiting to execute. Return inspect (plots, selected reference inputs and/or calculations) "
-                           "or unresolved. Acceptance or another edit requires fresh current images first.")
+                system += "\nInspect the completed current run or report why inspection cannot proceed."
             if index == config.max_visual_review_observations:
-                system += ("\nCURRENT PHASE: no observations remain. Return a supported conclusion "
-                           "using the available evidence and allowed actions. If evidence is insufficient, "
-                           "return unresolved and identify what is missing. Exhausting the budget is "
-                           "not evidence for acceptance or a reason to relax the original requirement.")
+                system += "\nObservation budget exhausted. Return a supported conclusion or report the missing evidence."
             step = _request_step(
-                client, prompt, system,
+                client, json.dumps(decision_context, ensure_ascii=False), system,
                 [item["output_path"] for item in artifacts], "visual_review", rejected_response,
                 schema=schema, validation_context=validation_context)
             turns.append({"decision": step.model_dump()})
             if step.action != "inspect" and current_image_count:
+                if step.required_verification:
+                    study["required_verification"] = study.get("required_verification") or step.required_verification
                 proposed = step.model_dump()
                 turns[-1].update(proposed_decision=proposed, decision=None)
-                audit_context = {**context, "current_observations": turns,
-                                 "current_result_status": "native execution completed after the last applied changes",
-                                 "current_image_count": current_image_count, "allowed_actions": allowed,
-                                 "available_evidence_ids": evidence_ids,
-                                 "proposed_conclusion": proposed,
-                                 "remaining_observations": config.max_visual_review_observations - index}
+                audit_context = {**decision_context, "proposed_conclusion": proposed}
                 step = _request_step(
                     client,
                     json.dumps(audit_context, ensure_ascii=False),
@@ -420,10 +340,9 @@ def review_visual_results(state):
                 turns[-1]["decision"] = step.model_dump()
             if step.acceptance_scope:
                 study.setdefault("acceptance_scope", step.acceptance_scope)
-            clause = (step.required_verification or "").strip()
-            if clause and clause in state["user_requirement"]:
-                study["required_verification"] = study.get("required_verification") or clause
-            else:
+            if step.required_verification:
+                study["required_verification"] = study.get("required_verification") or step.required_verification
+            elif step.action != "inspect":
                 study.setdefault("required_verification", None)
             if step.evidence_record:
                 study["evidence"].append({"run_id": current_id, **step.evidence_record.model_dump()})
@@ -454,14 +373,21 @@ def review_visual_results(state):
             report = step.model_dump()
             repairs.update(assess_experiment(state, study, current_id, step.experiment_assessment,
                                             action=step.action))
+            selected_id = (study["experiments"][-1]["selected_run"] if step.experiment_assessment else current_id)
             if step.action == "repair":
                 if not rerun_budget["remaining"]:
                     report.update(action="unresolved", repair=None,
                                   summary="Visual correction requested after the rerun budget was exhausted: " + step.summary)
                     termination = "visual_review_rerun_limit"
                 else:
-                    checkpoint = retain_run(state, study, current_id)
-                    repairs.update(apply_stage_decision(state, "solver", step.repair))
+                    selected_state = {**state, **repairs}
+                    checkpoint = retain_run(selected_state, study, selected_id)
+                    # An unassessed intermediate edit must not replace the previous delivery.
+                    if state.get("visual_review_checkpoint") and step.experiment_assessment is None:
+                        checkpoint = state["visual_review_checkpoint"]
+                    publish_result(selected_state, f"run-{checkpoint['round']:03d}", checkpoint=checkpoint,
+                                   review_status="trial_pending")
+                    repairs.update(apply_stage_decision(selected_state, "solver", step.repair))
                     if step.experiment:
                         repairs["review_analysis"] += "\nControlled verification plan:\n" + json.dumps(
                             step.experiment.model_dump(), ensure_ascii=False)
@@ -469,7 +395,7 @@ def review_visual_results(state):
                                    visual_review_checkpoint=checkpoint,
                                    visual_review_reruns=reruns_used + 1)
                     if step.experiment:
-                        schedule_experiment(study, current_id, step.experiment, step.repair)
+                        schedule_experiment(study, selected_id, step.experiment, step.repair)
             break
     except Exception as exc:
         report.update(action="unresolved", repair=None, summary=f"Visual review could not complete: {exc}")
@@ -479,6 +405,8 @@ def review_visual_results(state):
                 and not state.get("error_logs") and not state["solver_execution"].get("error_logs")):
             # Even a catalog/provider failure must not silently adopt an unassessed candidate.
             study, current_id = start_run(state["visual_review_study"], round_number, {})
+        if study is not None and not study.get("required_verification"):
+            study.pop("required_verification", None)  # This round did not establish advisory scope.
     if study is not None and report["action"] == "unresolved" and study.get("pending") is not None:
         try:
             repairs.update(abandon_experiment(state, study, current_id))
@@ -494,7 +422,7 @@ def review_visual_results(state):
     if study is not None:
         report["acceptance_scope"] = study.get("acceptance_scope", state["user_requirement"])
         report["required_verification"] = study.get("required_verification")
-        report["selected_run"] = current_id
+        report["selected_run"] = selected_id or current_id
         if (study["experiments"] and study["experiments"][-1].get("selected_run")
                 and study["experiments"][-1].get("candidate") == current_id):
             report["selected_run"] = study["experiments"][-1]["selected_run"]
@@ -528,6 +456,10 @@ def review_visual_results(state):
             errors = [{"file": "visual_review", "error_content": report["uncertainty"]}]
             result.update(workflow_status="failed", error_logs=errors,
                           solver_execution={"executed": False, "error_logs": errors})
+    if (report["action"] in {"pass", "unresolved"} and report.get("selected_run")
+            and result.get("workflow_status") != "failed" and not result.get("visual_review_checkpoint")
+            and (state.get("solver_execution") or {}).get("executed")):
+        publish_result({**state, **repairs}, report["selected_run"], review_status=report["action"])
     return result
 
 

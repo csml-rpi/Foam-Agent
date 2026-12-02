@@ -409,7 +409,11 @@ def import_case(
         work = output_root / "work"
         report = output_root / "report"
         shutil.copytree(selected, original, symlinks=False)
-        shutil.copytree(selected, work, symlinks=False)
+        # Keep the imported review in original/. The working case owns its new review.
+        def prior_review(directory, names):
+            return {"visual-review"} if Path(directory) == selected / ".foamagent" else set()
+
+        shutil.copytree(selected, work, symlinks=False, ignore=prior_review)
         report.mkdir(parents=True, exist_ok=True)
 
     manifest = CaseManifest(

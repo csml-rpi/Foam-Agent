@@ -1,5 +1,6 @@
 from logger import print
 from typing import Optional
+from uuid import uuid4
 from langgraph.graph import StateGraph, START, END
 import argparse
 from pathlib import Path
@@ -38,6 +39,7 @@ from router_func import (
 from logger import close_logging, logging_context
 from services.plan import DEFAULT_IMPORTED_REQUIREMENT
 from services.workflow_report import WorkflowReport
+from services.result_delivery import selected_result
 from services.visual_checkpoint import restore_visual_checkpoint, restore_interrupted_visual_trial
 from services.visual_review import finalize_visual_delivery
 
@@ -109,6 +111,7 @@ def initialize_state(
     llm_service = None
     state = GraphState(
         user_requirement=user_requirement,
+        workflow_id=uuid4().hex,
         config=config,
         case_dir="",
         case_name="",
@@ -223,6 +226,11 @@ def main(
         # Invoke the graph
         result = app.invoke(initial_state, config={"recursion_limit": config.workflow_recursion_limit})
 
+        if result.get("case_dir") and result.get("workflow_id"):
+            selected = selected_result(result["case_dir"], result["workflow_id"])
+            if selected is not None:
+                result["delivered_case_dir"] = str(selected)
+                print(f"<delivered_case>{selected}</delivered_case>")
         termination_reason = result.get("termination_reason")
         if result.get("workflow_status") == "partial_success":
             print(f"<workflow_end>Simulation executed; workflow incomplete: {result.get('workflow_message') or termination_reason}</workflow_end>")

@@ -7,6 +7,7 @@ import select
 import shutil
 import sys
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from pydantic import BaseModel, Field
@@ -85,7 +86,9 @@ def _headless_display():
                     server.kill()
 
 
-def _run_render_script(script_path):
+def _run_render_script(script_path, scratch_dir):
+    tempfile.tempdir = scratch_dir
+    os.environ["TMPDIR"] = scratch_dir
     sys.path.insert(0, str(Path(script_path).parent))
     with _headless_display():
         runpy.run_path(script_path, run_name="__main__")
@@ -152,15 +155,17 @@ def run_pyvista_script(
             Path(path).unlink()
 
     try:
-        run_owned_process(
-            [sys.executable, '-c',
-             'import sys; sys.path.insert(0, sys.argv[1]); '
-             'from services.visualization import _run_render_script; _run_render_script(sys.argv[2])',
-             str(Path(__file__).resolve().parents[1]), script_path],
-            cwd=case_dir,
-            check=True,
-            timeout=timeout_s,
-        )
+        # Parent ownership cleans partial field exports even after a hard timeout.
+        with tempfile.TemporaryDirectory(prefix=".render-", dir=Path(script_path).parent) as scratch:
+            run_owned_process(
+                [sys.executable, '-c',
+                 'import sys; sys.path.insert(0, sys.argv[1]); '
+                 'from services.visualization import _run_render_script; _run_render_script(sys.argv[2], sys.argv[3])',
+                 str(Path(__file__).resolve().parents[1]), script_path, scratch],
+                cwd=case_dir,
+                check=True,
+                timeout=timeout_s,
+            )
 
         for expected_png_abs in expected_paths:
             try:

@@ -11,7 +11,6 @@ from .review_history import ReviewHistory
 from .stage_plan import stage_outcome
 from .run_hpc import hpc_execution_outputs
 from .case_paths import safe_case_path
-from .visual_study import candidate_time_conflict
 
 
 def solver_attempt_contract(config):
@@ -71,12 +70,6 @@ def prepare_solver_attempt(state, runner):
         print(f'<runner>{message}</runner>')
         return {**current, 'workflow_status': 'failed', 'termination_reason': 'repair_made_no_progress',
                 'workflow_message': message, 'error_logs': failed[fingerprint]}, True
-    if workspace and current.get('visual_review_checkpoint'):
-        conflict = candidate_time_conflict(current['case_dir'], workspace.source_dir, current.get('visual_review_study'))
-        if conflict:
-            current['solver_execution'] = {'executed': False, 'error_logs': []}
-            return _skip_visual_attempt(current, history, 'visual_review_repair_unverified',
-                                        'unreachable_measurement_times', conflict)
     history.append('run_started', stage='solver', runner=runner, input_fingerprint=fingerprint,
                    runtime_loop=current.get('loop_count', 0), prepared_control_dict=_prepared_controls(current['case_dir']))
     current['solver_attempt_started'] = monotonic()

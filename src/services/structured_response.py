@@ -8,6 +8,20 @@ from pydantic import BaseModel, ValidationError
 from logger import log_review
 
 
+def requirement_excerpt(evidence, requirement):
+    """Return the original matching text, accepting ordinary quotation marks and whitespace."""
+    excerpt = evidence.strip()
+    for opening, closing in [('"', '"'), ("'", "'"), ("“", "”"), ("‘", "’")]:
+        if excerpt.startswith(opening) and excerpt.endswith(closing):
+            excerpt = excerpt[1:-1].strip()
+            break
+    words = excerpt.split()
+    if not words:
+        return None
+    match = re.search(r"\s+".join(re.escape(word) for word in words), requirement)
+    return match[0] if match else None
+
+
 def parse_response(raw, schema, *, context=None):
     if isinstance(raw, BaseModel):
         raw = raw.model_dump()
@@ -39,6 +53,8 @@ def invoke_validated_response(client, user, system, schema, label, *, invoke_kwa
             # this schema. Transport and refusal exceptions also propagate.
             if error.title != expected_title:
                 raise
+            if raw is None:
+                raw = getattr(error, "response_text", None)
             rejected = {
                 "schema": schema.__name__, "attempt": attempt + 1,
                 "response": raw.model_dump() if isinstance(raw, BaseModel) else raw,
@@ -54,7 +70,7 @@ def invoke_validated_response(client, user, system, schema, label, *, invoke_kwa
             instruction = (
                 "Correct the response to satisfy the supplied schema and decision constraints. "
                 "Use the same case evidence; return one complete JSON object, without prose "
-                "or code fences. Do not omit required fields or invent fallback repair tasks."
+                "or code fences. Preserve the proposed action and its valid arguments when correcting a nested field. Do not omit required fields or invent fallback repair tasks."
             )
             try:
                 context = json.loads(user)

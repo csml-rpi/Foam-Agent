@@ -15,14 +15,17 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-from utils import _time_directory_value, case_file_key, read_case_text, resolve_case_file
+from utils import case_file_key, read_case_text, resolve_case_file
 
-from .case_inputs import canonical_input_protections, case_input_digests, dictionary_code, dictionary_entries, read_case_inputs
-from .case_paths import safe_case_path
+from .case_inputs import canonical_input_protections, case_input_digests, dictionary_code, dictionary_entries, dictionary_primitive_entry, read_case_inputs
+from .case_paths import safe_case_path, safe_case_relative_from_text
+from .stage_plan import intervention_paths
+from .native_fields import saved_time_directory
 from .execution_logs import declared_startup_inputs, execution_log_context
 from .visual_checkpoint import checkpoint_path, save_visual_checkpoint, select_visual_checkpoint
+from .field_comparison import compare_completed_fields
 from .visual_observation import (
-    ComparisonAlignment, FieldComparison, ObservationPlot, ObservationRequest, compare_completed_fields,
+    VOLUME_MEASUREMENTS, ComparisonAlignment, FieldComparison, ObservationPlot,
 )
 
 
@@ -89,7 +92,14 @@ class ExperimentMeasurements(BaseModel):
     question: str = Field(min_length=1)
     alignment: ComparisonAlignment | None = None
     plots: list[ObservationPlot] = Field(min_length=1, max_length=6)
-    field_comparison: FieldComparison | None = None
+    field_comparison: FieldComparison | None = Field(default=None, description=(
+        "Optional additional field norm. Omit unless needed. For physical_time without a time window "
+        "supply its own saved time, independently of plot times."))
+
+
+class PreparedInputChange(BaseModel):
+    path: str = Field(description="Exact case-relative path of the field prepared before solving")
+    producer: str = Field(min_length=1, description="The operation expected to rewrite this field")
 
 
 class VerificationPlan(BaseModel):
@@ -100,16 +110,24 @@ class VerificationPlan(BaseModel):
     falsifying_observation: str = Field(min_length=1)
     controlled_change: str = Field(min_length=1,
         description="The change from the current baseline to this next candidate only; agree with the repair tasks and operation request")
+    preprocessing_outputs: list[PreparedInputChange] = Field(default_factory=list, max_length=16, description=(
+        "For a controlled comparison, identify each executed input field intentionally rewritten by "
+        "preprocessing and its producing operation. Use exact case-relative paths. Canonical input edits "
+        "still require repair file tasks. Omit when the run does not prepare changed fields."))
     invariants: list[str] = Field(min_length=1, max_length=12)
     constraint_basis: str = Field(min_length=1,
         description="Explain compatibility with the original requirement, including fixed mesh/time/runtime limits")
     measurements: ExperimentMeasurements
-    candidate_clock: Literal["fixed_step"] | None = Field(default=None,
-        description="Use fixed_step only for a transient candidate with a standard double-precision OpenFOAM clock, literal fixed steps, and no operation that changes the clock or creates additional time folders. Otherwise use null.")
 
     @model_validator(mode="after")
     def reproducible_measurement(self):
         validate_comparison(self.measurements)
+        if self.preprocessing_outputs and self.kind != "controlled_comparison":
+            raise ValueError("Declare preprocessing outputs only for a controlled physical comparison")
+        for output in self.preprocessing_outputs:
+            safe_case_relative_from_text(output.path)
+            if not output.producer.strip():
+                raise ValueError("Identify the operation producing each changed input")
         return self
 
 
@@ -118,7 +136,7 @@ class ExperimentAssessment(BaseModel):
     supporting_evidence: list[str] = Field(max_length=12)
     contradicting_evidence: list[str] = Field(max_length=12)
     remaining_uncertainty: str
-    selected_run: str = Field(description="Use current when continuing repairs; for a terminal decision, current or the pending experiment's baseline ID. Select the canonical result for this action, not a hypothetical fallback or an accuracy score")
+    selected_run: str = Field(description="Select current or the pending experiment's baseline ID. Any further trial will start from the selected result and its canonical inputs.")
     selection_reason: str = Field(min_length=1)
 
 
@@ -141,8 +159,13 @@ def validate_comparison(request):
     measurements = [*request.plots, request.field_comparison] if request.field_comparison else request.plots
     if implicit_time and any(item.time is not None for item in measurements):
         raise ValueError("Steady-state and time-window alignments require time=null for all measurements")
-    if not implicit_time and any(item.time is None for item in measurements):
-        raise ValueError("Matched comparisons require explicit physical times or a declared alignment")
+    if not implicit_time:
+        missing = [f"plots[{i}].time" for i, plot in enumerate(request.plots) if plot.time is None]
+        if request.field_comparison is not None and request.field_comparison.time is None:
+            missing.append("field_comparison.time")
+        if missing:
+            raise ValueError(f"Matched comparisons require explicit physical times at {', '.join(missing)}. "
+                             "Supply a baseline saved time for each, or omit an optional unused measurement.")
     for plot in request.plots:
         if plot.kind in {"slice", "streamlines", "vectors"} and plot.origin is None:
             raise ValueError("Matched spatial views require an explicit physical origin")
@@ -177,7 +200,7 @@ def study_context(study, current_id):
         if experiment.get('comparison'):
             item['comparison_evidence'] = [
                 {key: artifact[key] for key in ('run_id', 'evidence_id', 'actual_time', 'value', 'cells',
-                                                'sampled_volume', 'selected_cells') if key in artifact}
+                                                'sampled_volume', 'selected_cells', 'reader_error_bound', 'field_dimensions') if key in artifact}
                 for artifact in experiment['comparison']['artifacts']]
             item['comparison_error'] = experiment['comparison'].get('error')
             if 'field_comparison' in experiment['comparison']:
@@ -193,11 +216,7 @@ def study_context(study, current_id):
 
 
 def schedule_experiment(study, current_id, plan, repair):
-    allowed = sorted({case_file_key(task.file) for task in repair.target_files if task.task_action == 'write'})
-    if repair.action == 'repair_mesh':
-        allowed.append('Allmesh')
-    elif repair.operations is not None:
-        allowed.append('Allrun')
+    allowed = sorted(intervention_paths(repair, "solver"))
     study['experiments'].append({"baseline": current_id, "plan": plan.model_dump(),
                                  "candidate": None, "assessment": None, "declared_inputs": allowed})
     study['pending'] = len(study['experiments']) - 1
@@ -234,82 +253,6 @@ def _explicit_times(measurements):
     return times - {None}
 
 
-def candidate_time_conflict(case_dir, input_dir, study):
-    """Find necessary time conflicts for a declared fixed clock using written inputs.
-
-    This checks reachability, including an allowance for time-name rounding. Write
-    intervals and retained output are verified from actual saved results.
-    """
-    study = study or {}
-    pending = study.get('pending')
-    if pending is None:
-        return None
-    experiment = study['experiments'][pending]
-    plan = experiment['plan']
-    if plan.get('candidate_clock') != 'fixed_step':
-        return None
-    measurements = ExperimentMeasurements.model_validate(plan['measurements'])
-    alignment = measurements.alignment
-    if alignment and alignment.basis == 'steady_state':
-        return None
-    try:
-        contents = read_case_text(safe_case_path(case_dir, 'system', 'controlDict'), limit=64_000)
-        code = dictionary_code(contents)
-        if len(contents) >= 64_000 or '#' in code or '$' in code:
-            return None
-        controls = {}
-        for key, lo, hi in dictionary_entries(code):
-            if hi is None or key[0] in controls:
-                return None
-            controls[key[0]] = code[lo:hi].strip().removesuffix(';').strip()
-        if (controls.get('startFrom') != 'startTime' or controls.get('stopAt', 'endTime') != 'endTime'
-                or controls.get('adjustTimeStep') not in {'no', 'false', 'off'}
-                or controls.get('writeControl') not in {'timeStep', 'runTime'}
-                or ''.join(controls.get('functions', '{}').split()) != '{}'
-                or ''.join(controls.get('libs', '()').split()) != '()'):
-            return None
-        start, end, step = (float(controls[key]) for key in ('startTime', 'endTime', 'deltaT'))
-        precision = int(controls.get('timePrecision', '6'))
-        time_format = controls.get('timeFormat', 'general')
-        if not (0 <= start <= end and step > 0 and math.isfinite(end + step)
-                and 1 <= precision <= 17 and time_format in {'general', 'scientific', 'fixed'}):
-            return None
-        scale = end + step
-        steps = (end - start) / step + 2
-        # A full least-significant digit and a conservative addition-error bound.
-        exponent = 0 if time_format == 'fixed' else math.floor(math.log10(scale)) + 1
-        tolerance = 10.0 ** (exponent - precision) + 8 * steps * math.ulp(scale)
-        if not math.isfinite(tolerance):
-            return None
-        initial = {_time_directory_value(path.name) for path in Path(input_dir).iterdir() if path.is_dir()}
-    except (OSError, ValueError, KeyError, OverflowError):
-        return None  # Includes, custom clocks and unreadable controls provide no forecast.
-
-    def reachable(time):
-        if time in initial:
-            return True
-        if not start - tolerance <= time <= scale + tolerance:
-            return False
-        offset = (time - start) / step
-        if not math.isfinite(offset):
-            return True  # An unresolved numerical bound cannot rule out the measurement.
-        nearest_step = round(offset)
-        return abs(time - (start + nearest_step * step)) <= tolerance
-
-    clock = f'startTime={start:g}, endTime={end:g}, deltaT={step:g}'
-    window = alignment.time_window if alignment else None
-    if window is not None:
-        baseline = next(run['catalog']['times'] for run in study['runs'] if run['id'] == experiment['baseline'])
-        low, high = window
-        if not any(low <= time <= high and reachable(time) for time in baseline):
-            return f'No baseline output in [{low:g}, {high:g}] is reachable on the candidate fixed-step clock ({clock}).'
-    else:
-        missing = sorted(time for time in _explicit_times(measurements) if not reachable(time))
-        if missing:
-            return f'Required saved times {missing} are unreachable on the candidate fixed-step clock ({clock}).'
-    return None
-
-
 def validate_experiment_selection(study, current_id, assessment, *, action):
     """Validate a proposed selection before touching either saved result."""
     pending = study.get('pending')
@@ -323,7 +266,7 @@ def validate_experiment_selection(study, current_id, assessment, *, action):
     selected = current_id if assessment.selected_run == 'current' else assessment.selected_run
     if selected not in {current_id, experiment['baseline']}:
         raise ValueError("Select the current candidate or this experiment's baseline")
-    if selected == current_id or action == "pass":
+    if selected == current_id or action in {"pass", "repair"}:
         check = experiment.get('input_check') or {}
         if not check.get('passed'):
             raise ValueError("Trial inputs do not establish the declared controlled comparison: "
@@ -337,8 +280,6 @@ def validate_experiment_selection(study, current_id, assessment, *, action):
                 or (experiment['plan']['measurements'].get('field_comparison')
                     and not (field and field.get('complete_support')))):
             raise ValueError("The declared measurements need complete paired evidence before passing or selecting the candidate")
-    if selected != current_id and action == "repair":
-        raise ValueError("Retaining the baseline ends this experiment; do not repair a different run using candidate evidence")
     return selected
 
 
@@ -361,13 +302,22 @@ def assess_experiment(state, study, current_id, assessment, *, action):
 
 def abandon_experiment(state, study, current_id):
     """Unassessed verification candidates never silently replace their baseline."""
-    if study.get('pending') is None:
+    pending = study.get("pending")
+    if pending is None:
         return {}
-    return assess_experiment(state, study, current_id, ExperimentAssessment(
+    experiment = study["experiments"][pending]
+    baseline = next(run for run in study["runs"] if run["id"] == experiment["baseline"])
+    checkpoint = state.get("visual_review_checkpoint") or baseline["checkpoint"]
+    selected = f"run-{checkpoint['round']:03d}"
+    retain_run(state, study, current_id)
+    restored = select_visual_checkpoint(state, checkpoint)
+    assessment = ExperimentAssessment(
         interpretation="Verification could not be concluded", supporting_evidence=[],
         contradicting_evidence=[], remaining_uncertainty="No valid completed assessment",
-        selected_run=study['experiments'][study['pending']]['baseline'],
-        selection_reason="Retain baseline; preserve the completed candidate for inspection"), action="unresolved")
+        selected_run=selected, selection_reason="Retain last selected simulation after an inconclusive trial.")
+    experiment.update(assessment=assessment.model_dump(), selected_run=selected)
+    study["pending"] = None
+    return {key: restored[key] for key in checkpoint["state"]}
 
 
 def changed_inputs(baseline, current, protected=()):
@@ -405,6 +355,45 @@ def _clock_values(root):
     return values
 
 
+def _saved_clock(case, time):
+    """Read the integrator's saved step at a measured output, including reconstructed parallel runs."""
+    for root in (Path(case), Path(case) / 'processor0'):
+        if not root.is_dir():
+            continue
+        directory = saved_time_directory(root, time)
+        if directory is None:
+            continue
+        path = resolve_case_file(safe_case_path(root, directory.name + '/uniform', 'time'))
+        if not path.is_file():
+            continue
+        data = read_case_text(path, limit=16_384)
+        step = dictionary_primitive_entry(data, 'deltaT')
+        index = dictionary_primitive_entry(data, 'index')
+        if step and index:
+            dt, count = float(step[1]), int(index[1])
+            if count > 0 and math.isfinite(dt) and dt > 0:
+                return {'time': time, 'deltaT': dt, 'index': count}
+    return None
+
+
+def _measured_clock_pairs(baseline, candidate, observation):
+    runs = observation.get('runs', [])
+    if len(runs) != 2:
+        return []
+    times = {(a['actual_time'], b['actual_time'])
+             for a, b in zip(runs[0]['artifacts'], runs[1]['artifacts'])}
+    for pair in (observation.get('field_comparison') or {}).get('pairs', []):
+        times.add(tuple(pair['times']))
+    pairs = []
+    for left, right in sorted(times):
+        before, after = _saved_clock(baseline, left), _saved_clock(candidate, right)
+        if before and after:
+            changed = ((left == right and before['index'] != after['index'])
+                       or not math.isclose(before['deltaT'], after['deltaT'], rel_tol=1e-12))
+            pairs.append({'baseline': before, 'candidate': after, 'step_changed': changed})
+    return pairs
+
+
 def check_experiment_inputs(state, baseline, experiment, protected):
     """Check complete input deltas in the canonical and executed case trees."""
     checkpoint = checkpoint_path(state, baseline['checkpoint'])
@@ -416,6 +405,7 @@ def check_experiment_inputs(state, baseline, experiment, protected):
 
     allowed = set(experiment['declared_inputs'])
     kind = experiment['plan']['kind']
+    generated = {case_file_key(output['path']) for output in experiment['plan'].get('preprocessing_outputs', [])}
     previous = baseline['checkpoint']['state']
     solver_files = set(map(case_file_key, declared_startup_inputs(
         [*(previous.get('solver_operations') or []), *state['solver_operations']])))
@@ -433,7 +423,7 @@ def check_experiment_inputs(state, baseline, experiment, protected):
     elif kind == 'time_refinement':
         allowed &= {'system/controlDict'}
 
-    issues, differences, all_changes = [], {}, set()
+    issues, differences = [], {}
     keep = canonical_input_protections(source, protected)
     if (checkpoint / 'inputs').is_dir():
         keep = canonical_input_protections(checkpoint / 'inputs', keep)
@@ -451,8 +441,17 @@ def check_experiment_inputs(state, baseline, experiment, protected):
         changed = {case_file_key(path) for path in before_files.keys() | after_files.keys()
                    if before_files.get(path) != after_files.get(path)}
         differences[name] = sorted(changed)
-        all_changes.update(changed)
-        unexpected = sorted(path for path in changed - allowed
+        # Generated fields may differ only in the executed tree. A change to the
+        # canonical program or one of its declared inputs must explain the intervention.
+        expected = allowed
+        if name == "executed" and kind == "controlled_comparison" and generated:
+            if not (set(differences.get("canonical", [])) & allowed):
+                issues.append("No independently observed canonical change to produce the declared outputs")
+            missing = generated - changed
+            if missing:
+                issues.append("Expected preprocessing outputs did not change: " + ", ".join(sorted(missing)))
+            expected = allowed | generated
+        unexpected = sorted(path for path in changed - expected
                             if not any(Path(path).is_relative_to(mesh) for mesh in active_meshes))
         if unexpected:
             issues.append(f"{name} inputs changed outside the trial: {', '.join(unexpected[:12])}")
@@ -466,12 +465,21 @@ def check_experiment_inputs(state, baseline, experiment, protected):
                     issues.append(f"{name} clock did not change")
             except (OSError, ValueError) as error:
                 issues.append(str(error))
-    if not all_changes:
-        issues.append("No changed inputs were observed")
+    executed = differences["executed"]
+    if not executed:
+        issues.append("No change in the executed inputs was observed")
     if kind == 'grid_refinement' and not any(
-            Path(path).is_relative_to(mesh) for path in all_changes for mesh in active_meshes):
+            Path(path).is_relative_to(mesh) for path in executed for mesh in active_meshes):
         issues.append("No change in the delivered mesh was observed")
-    return {"passed": not issues, "issues": issues, "changed_paths": differences}
+    clocks = []
+    if kind == 'time_refinement':
+        try:
+            clocks = _measured_clock_pairs(checkpoint / 'result', current, experiment.get('comparison') or {})
+            if not any(pair['step_changed'] for pair in clocks):
+                issues.append("No measured change in native time stepping at the compared outputs")
+        except (OSError, ValueError) as error:
+            issues.append(f"Could not compare saved time-step records: {error}")
+    return {"passed": not issues, "issues": issues, "changed_paths": differences, "saved_clocks": clocks}
 
 
 def _expanded_plot_scales(request, pinned, comparisons):
@@ -547,6 +555,12 @@ def observe_runs(state, study, current_id, request, relative_dir, observer, **kw
                     spec.camera_position, spec.focal_point, spec.view_up = record['camera']
                 if spec.color_limits is None and record.get('color_limits'):
                     spec.color_limits = record['color_limits']
+    for run in comparisons[1:]:
+        for spec, left, right in zip(request.plots, comparisons[0]['artifacts'], run['artifacts']):
+            if spec.kind in VOLUME_MEASUREMENTS or spec.kind == 'patch_sum':
+                key = 'dimensions' if spec.kind == 'patch_sum' else 'field_dimensions'
+                if left.get(key) is None or left[key] != right.get(key):
+                    errors.append({'run_id': run['run_id'], 'error': f'Cannot verify common dimensions for {spec.field}'})
     expanded = {}
     if len(comparisons) == len(ids) > 1 and not errors and all(len(c['artifacts']) == len(pinned.plots) for c in comparisons):
         expanded = _expanded_plot_scales(request, pinned, comparisons)
@@ -565,7 +579,7 @@ def observe_runs(state, study, current_id, request, relative_dir, observer, **kw
                     comparison['artifacts'][index] = artifact
     field_evidence = {}
     if field_request is not None and len(sources) == len(ids):
-        measured = compare_completed_fields(state['case_dir'], sources, field_request)
+        measured = compare_completed_fields(state['case_dir'], sources, field_request, kwargs.get('openfoam_target', ''))
         if measured.get('error'):
             errors.append({"field_comparison": measured['error']})
         field_evidence['field_comparison'] = {**measured, "request": field_request.model_dump(),
@@ -597,6 +611,7 @@ def grid_convergence(observed, request, *, experiments=()):
             return {**result, "reason": "Use a measured volume_mean, volume_integral or volume_rms"}
         result['levels'].append({"run_id": run['run_id'], "value": record['value'],
             "cells": record['cells'], "volume": record['domain_volume'],
+            "reader_error_bound": record.get("reader_error_bound"),
             "bounds": record['region_bounds'], "time": record['actual_time'],
             "sampled_volume": record.get('sampled_volume', record['domain_volume']),
             "volume_selection": (record.get('request') or {}).get('volume_selection'),
@@ -604,7 +619,17 @@ def grid_convergence(observed, request, *, experiments=()):
     levels = sorted(result['levels'], key=lambda level: level['cells'])
     if len(levels) < 2:
         return {**result, "reason": "At least two measured levels are needed"}
-    result['successive_absolute_changes'] = [abs(b['value'] - a['value']) for a, b in zip(levels, levels[1:])]
+    changes = []
+    for left, right in zip(levels, levels[1:]):
+        errors = [left['reader_error_bound'], right['reader_error_bound']]
+        delta = abs(right['value'] - left['value'])
+        if None in errors or (sum(errors) > 0 and delta <= sum(errors)):
+            changes.append(None)
+        else:
+            changes.append(delta)
+    result['successive_absolute_changes'] = changes
+    if None in changes:
+        return {**result, "reason": "Reader precision does not resolve successive changes"}
     if not request.systematic_family or len(levels) != 3:
         return {**result, "reason": "Conditional order estimation requires three systematic levels"}
     if not request.temporal_and_iterative_controlled:

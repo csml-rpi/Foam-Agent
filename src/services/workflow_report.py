@@ -271,7 +271,7 @@ class WorkflowReport:
             'successful execution alone does not establish physical correctness.</p>'
             f'<div class="panel overview">{_value(summary)}{stopped}</div>'
             f'<p class="meta">Started {escape(self.started)} · {monotonic() - self.clock:.2f} s</p>'
-            f'<p class="meta">Case: {escape(str(state.get("case_dir") or "Not recorded"))}</p>'
+            f'<p class="meta">Case: {escape(str(state.get("delivered_case_dir") or state.get("case_dir") or "Not recorded"))}</p>'
             f'<details class="panel"><summary>User requirement</summary>{_value(self.requirement or state.get("user_requirement"))}</details>'
             '<h2>Execution path</h2><p class="meta">Actual order, including retries. Expand a step to inspect its evidence.</p>'
             f'<nav class="path" aria-label="Execution path">{"".join(path)}</nav>'

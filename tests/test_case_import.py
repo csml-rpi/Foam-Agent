@@ -299,6 +299,9 @@ def test_rewrite_reads_solver_from_current_control_dict(tmp_path):
 @pytest.mark.parametrize("archive_input", [False, True])
 def test_import_materialises_original_and_work_and_detects_target(tmp_path: Path, target: str, archive_input: bool) -> None:
     source = _make_case(tmp_path / "source", target)
+    previous = Path(".foamagent/visual-review/runs/run-001/checkpoint.json")
+    (source / previous).parent.mkdir(parents=True)
+    (source / previous).write_text("previous review")
     original = (source / "system" / "controlDict").read_bytes()
     if archive_input:
         archive = tmp_path / "case.zip"
@@ -310,6 +313,10 @@ def test_import_materialises_original_and_work_and_detects_target(tmp_path: Path
 
     manifest = import_case(source, output)
 
+    assert (output / "original" / previous).read_text() == "previous review"
+    from services.visual_checkpoint import save_visual_checkpoint
+    checkpoint = save_visual_checkpoint({"case_dir": str(output / "work")}, 1)
+    assert Path(checkpoint["directory"]) == (output / "work" / previous).parent
     assert manifest.platform == target
     assert manifest.application == "icoFoam"
     assert (output / "original" / "system" / "controlDict").is_file()

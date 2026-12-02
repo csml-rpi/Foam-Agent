@@ -233,13 +233,25 @@ After successful local or HPC execution, the model inspects the result against
 the original requirement. It selects fields, views, physical locations and saved
 times, and can request native profiles, volume measurements, saved patch fluxes,
 reference input excerpts or scalar calculations. Temporary cases used for native
-observations are removed after measurement. The workflow retains the evidence
-and diagnostic logs.
+observations are removed after measurement. When some output times are still
+partitioned, the review can read them alongside reconstructed times. Patch flux
+measurements gather saved face values in a temporary case. The workflow retains the evidence
+and diagnostic logs. Interpolated line profiles have gaps outside the mesh.
+For comparisons between saved fields, the absolute RMS interval reports reader
+rounding uncertainty. Volume means, integrals and RMS measurements include a
+reader error bound. Changes below the reader’s resolution are reported as null
+in field comparisons and grid convergence estimates.
 
 The review returns `pass`, `repair` or `unresolved`. The same model audits
 conclusions against the current images and measurements. Corrections use the
 existing mesh or solver repair path and are reviewed again after execution.
 The workflow saves the completed result and its source inputs before a rerun.
+During visual review, `.foamagent/visual-review/delivery.json` identifies the selected native
+result for this workflow. Before any trial can change the working case, selection moves
+to the saved checkpoint. An external supervisor can call
+`services.result_delivery.selected_result(case_dir, workflow_id)` even after the worker
+stops. A pending review or a timed-out workflow can still have a completed simulation.
+The record describes delivery and review status independently of the process exit code.
 When retaining a previous result, it stages the matching mesh, saved fields and
 source inputs before replacing the delivery. Unconfirmed HPC jobs can still be
 writing the case, so restoration waits for a confirmed stop.
@@ -247,7 +259,9 @@ writing the case, so restoration waits for a confirmed stop.
 For numerical verification, an experiment declares the change, invariants and
 measurements before running. The workflow compares complete canonical and executed
 inputs for undeclared changes. A grid trial preserves the solver inputs; a time-step
-trial changes numerical clock and output controls. The review
+trial changes numerical clock and output controls. It also checks the step size
+or step index recorded in the native `uniform/time` files at the measured
+outputs. Missing evidence leaves the trial unresolved. The review
 compares saved outputs at the same physical time and locations, with shared
 scales. It can use a declared interval to find a common saved time, or compare
 the latest converged states of a steady problem. An incomplete comparison
@@ -264,8 +278,11 @@ mesh, physics and resource constraints remain binding.
 Visual Review is enabled in both execution modes and requires an image-capable
 model. Disable it with `--no-visual_review`, `Config(enable_visual_review=False)`
 or `enable_visual_review=false` in MCP `run_case`. The defaults allow six
-observations per successful result and three visual reruns. Runtime error
-repairs use their separate `max_loop` allowance.
+observations per successful result and five visual reruns. Runtime error
+repairs use their separate `max_loop` allowance. During a controlled trial, a runtime
+repair can edit the declared inputs. When the repair requires a different intervention,
+the workflow restores the selected result. A subsequent visual trial can start from a
+previously selected baseline and its matching inputs.
 
 The workflow delivers completed native results and requested presentation plots
 even when the advisory review is unresolved. Required or unclassified
@@ -276,7 +293,9 @@ plot errors separately.
 
 Find the latest verdict in `<case>/.foamagent/visual-review/final.json`.
 The same directory holds observation images and measurements, both model
-decisions, completed-run snapshots, and `study.json`.
+decisions, completed-run snapshots, and `study.json`. When importing a reviewed
+case, the old history is preserved under `original/`. The working copy starts a
+new review history.
 
 ## Custom Meshes
 

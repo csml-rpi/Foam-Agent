@@ -226,37 +226,36 @@ def initial_write(
     generation_contract = _generation_contract(openfoam_fork)
     advice = similar_case_advice.model_dump() if hasattr(similar_case_advice, "model_dump") else similar_case_advice
     pre_solver_steps = advice.get("pre_solver_steps", []) if operations is None and isinstance(advice, dict) else []
-    copied_reference_files = {}
-    copy_errors = []
     file_advices = advice.get('per_file', []) if isinstance(advice, dict) else []
+    advice_by_path = {}
     script_name = 'Allmesh' if allrun_phase == 'mesh' else 'Allrun'
-    copy_targets = {(task['folder_name'].strip('/.'), case_file_key(task['file_name'])) for task in subtasks
-        if not (task['folder_name'] in ('', '.') and task['file_name'] == script_name and operations is not None)
-        and not (reuse_generated_dir and resolve_case_file(safe_case_path(
-            reuse_generated_dir, task['folder_name'], task['file_name'])).is_file())}
-    copy_advices = [item for item in file_advices if item.get('classification') == 'copy'
-        and (item.get('folder_name', '').strip('/.'), case_file_key(item.get('file_name', ''))) in copy_targets]
-    if copy_advices:
-        try:
-            sources = {}
-            for task in subtasks:
-                destination = safe_case_relative_path(task['folder_name'], task['file_name']).as_posix()
-                if task['folder_name'] in ('', '.') and task['file_name'] == script_name and operations is not None:
-                    continue  # Approved operation plans own their rendered script.
-                choices = [item for item in copy_advices
-                    if item.get('folder_name', '').strip('/.') == task['folder_name'].strip('/.')
-                    and case_file_key(item.get('file_name', '')) == case_file_key(task['file_name'])]
-                if not choices:
-                    continue
-                if len(choices) != 1 or choices[0].get('delta'):
-                    raise ValueError(f'A copy task requires one unmodified reference instruction: {destination}')
-                sources[destination] = choices[0].get('reference_file') or destination
-            copied_reference_files = exact_reference_inputs(tutorial_reference, sources)
-        except ValueError as error:
-            copy_errors.append({'file': 'reference_copy', 'error_content': str(error)})
-    if copy_errors:
+    try:
+        for item in file_advices:
+            path = safe_case_relative_path(item.get('folder_name', ''), item.get('file_name', ''))
+            key = case_file_key(path)
+            if key in advice_by_path:
+                raise ValueError(f'Conflicting reference instructions for {path}')
+            advice_by_path[key] = item
+
+        sources = {}
+        for task in subtasks:
+            destination = safe_case_relative_path(task["folder_name"], task["file_name"]).as_posix()
+            choice = advice_by_path.get(case_file_key(destination))
+            if not choice or choice.get('classification') != 'copy':
+                continue
+            if destination == script_name and operations is not None:
+                continue  # The approved operations own this script.
+            if reuse_generated_dir and resolve_case_file(safe_case_path(
+                    reuse_generated_dir, task['folder_name'], task['file_name'])).is_file():
+                continue
+            if choice.get('delta'):
+                raise ValueError(f'A copy task requires an unmodified reference instruction: {destination}')
+            sources[destination] = choice.get('reference_file') or destination
+        copied_reference_files = exact_reference_inputs(tutorial_reference, sources)
+    except ValueError as error:
         return {'dir_structure': {}, 'foamfiles': FoamPydantic(list_foamfile=[]),
-                'written_files': [], 'updated_files': [], 'error_logs': copy_errors}
+                'written_files': [], 'updated_files': [],
+                'error_logs': [{'file': 'reference_copy', 'error_content': str(error)}]}
     INITIAL_WRITE_SYSTEM_PROMPT = (
         "You are an expert in OpenFOAM simulation and numerical modeling."
         "Your task is to generate a complete and functional file named: <file_name>{file_name}</file_name> within the <folder_name>{folder_name}</folder_name> directory. "
@@ -283,7 +282,7 @@ def initial_write(
             "\nThe per-file planning advice describes how to use the reference. "
             "For reuse, retain its structure and settings except changes required by the user, "
             "the target runtime, or consistency with actual generated dependencies. "
-            "For modify, apply the described delta and any other changes necessary for those same constraints. "
+            "For modify, change only entries justified by the described conflict or an actual dependency. Preserve all other compatible values from the selected reference, including distinct internal and boundary settings. "
             "Do not redesign compatible reference settings or add speculative numerical tuning. "
             "The advice is fallible: explicit user requirements and actual compatibility take precedence; "
             "a reference default is never an additional user requirement. "
@@ -293,9 +292,7 @@ def initial_write(
         # writer can reconcile it with the task, user constraints and target.
         file_reference = tutorial_reference
         if isinstance(advice, dict) and "per_file" in advice:
-            file_advice = next((item for item in advice["per_file"]
-                                if item.get("folder_name", "").strip("/.") == folder_name.strip("/.")
-                                and case_file_key(item.get("file_name", "")) == logical_name), None)
+            file_advice = advice_by_path.get(case_file_key(safe_case_relative_path(folder_name, file_name)))
             if file_advice:
                 advice_text = f"<file_advice>{file_advice}</file_advice>\n"
         elif advice:
@@ -347,7 +344,6 @@ def initial_write(
         file_name = subtask["file_name"]
         folder_name = subtask["folder_name"]
         file_path.parent.mkdir(parents=True, exist_ok=True)
-        script_name = 'Allmesh' if allrun_phase == 'mesh' else 'Allrun'
         if folder_name in ('', '.') and file_name == script_name and operations is not None:
             content = render_stage_script(operations)
             save_file(str(file_path), content)

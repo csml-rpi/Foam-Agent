@@ -1,6 +1,7 @@
 """Shared mesh planning and single-pass backend execution services."""
 from logger import print
 
+from importlib.util import find_spec
 from pathlib import Path
 import shutil
 import tempfile
@@ -33,11 +34,8 @@ from .review_policy import SOURCE_AUTHORITY_POLICY
 
 MESH_REFERENCE_POLICY = (
     SOURCE_AUTHORITY_POLICY + " " +
-    "For compatible tutorial geometry, preserve coordinates, curved edges, block connectivity "
-    "and grading unless the requirement calls for a change. Count cells from the actual "
-    "block subdivisions before adapting resolution: retain an already compliant mesh. "
-    "If coarsening is necessary, preserve relative blockwise and directional resolutions; "
-    "geometrically different blocks need not have identical subdivision counts. "
+    "Check the reference geometry and resolution against the requirement. Preserve compatible "
+    "features and justify changes using the requested domain, physical scales and mesh limits. "
 )
 
 
@@ -135,6 +133,8 @@ def plan_meshing(state):
         print(f"<mesh_reference>{reference['case']}: {reference['reason']}</mesh_reference>")
     reference = {**reference, 'native_dictionary_references': native_dictionary_context(
         (reference.get('content') or '') + '\n' + (reference.get('script') or ''))}
+    gmsh_availability = ("unverified on the HPC node" if state.get("requires_hpc")
+                         else "installed" if find_spec("gmsh") else "not installed")
     prompt = (
         f"<user_requirement>{state['user_requirement']}</user_requirement>\n"
         f"<custom_mesh_path>{state.get('custom_mesh_path') or ''}</custom_mesh_path>\n"
@@ -144,6 +144,7 @@ def plan_meshing(state):
         f"<case_contents>{state.get('foamfiles') or ''}</case_contents>\n"
         f"<omitted_files>{state.get('input_omissions') or {}}</omitted_files>\n"
         f"<mesh_candidates>{mesh_candidates(case)}</mesh_candidates>\n"
+        f"<gmsh_python_module>{gmsh_availability}</gmsh_python_module>\n"
         f"<actual_mesh>{state.get('mesh_info') or {}}</actual_mesh>\n"
         f"<mesh_reference>{reference}</mesh_reference>\n"
         f"<previous_boundary_plan>{state.get('mesh_boundary_plan') or []}</previous_boundary_plan>\n"
@@ -202,7 +203,9 @@ def plan_meshing(state):
         "setup as needed. Do not output the solver script; solver_planner owns it. "
         "Keep physical field preparation and solver-parallel setup out of Allmesh. "
         "Plan the startup dictionaries required by the selected utilities, including backend "
-        "gmshToFoam/checkMesh calls, as stage mesh file tasks before execution. Inspect existing "
+        "gmshToFoam/checkMesh calls, as stage mesh file tasks before execution. The Gmsh generator "
+        "executes generate_mesh.py in the application interpreter. Check its module availability "
+        "before planning a script that imports gmsh. Inspect existing "
         "files and preserve them unless changes are needed. Create only missing dictionaries "
         "the selected tools require, such as controlDict or tool-dependent fvSchemes/fvSolution; "
         "the executor does not supply default dictionaries. Specify their required contents "
@@ -258,7 +261,8 @@ def _write_mesh_files(state, *, file_written_callback=None):
     return initial_write(
         case_dir=str(case), subtasks=tasks,
         user_requirement=state["user_requirement"] + "\nWrite only the mesh-stage "
-        "files. Any controlDict here is the minimal bootstrap for mesh utilities."
+        "files. Mesh utilities initialize the native time database. When writing controlDict, retain the "
+        "complete compatible startup, time-step and output controls from the target reference."
         + "\n" + MESH_REFERENCE_POLICY
         + f"\n<mesh_boundary_plan>{state['mesh_boundary_plan']}</mesh_boundary_plan>"
         + f"\n<approved_operations>{state['mesh_operations']}</approved_operations>\nFollow the approved operations; do not independently select commands.",
@@ -291,12 +295,11 @@ def _prepare_mesh_script(state):
         if not (case / "Allmesh").is_file():
             return {"error_logs": [{"file": "Allmesh", "error_content": "run_existing requires an Allmesh script."}],
                     "mesh_execution": evidence}
-        script = {"allrun_path": str(case / "Allmesh")}
     elif action == "build_and_run":
         if not commands:
             return {"error_logs": [{"file": "mesh_plan", "error_content": "build_and_run requires mesh_commands."}],
                     "mesh_execution": evidence}
-        script = build_allrun(
+        build_allrun(
             case_dir=state["case_dir"],
             database_path=str(database_path_for_config(config)), searchdocs=config.searchdocs,
             dir_structure=state.get("dir_structure") or {},

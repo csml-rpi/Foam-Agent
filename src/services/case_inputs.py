@@ -202,7 +202,7 @@ def canonical_input_protections(source_dir, protected_inputs=()) -> list[str]:
     return list(dict.fromkeys(protected))
 
 
-def _input_paths(case_dir: str, *, protected_inputs=()) -> tuple[Path, list[Path], dict[str, str]]:
+def _input_paths(case_dir: str, *, protected_inputs=(), include_hidden=False) -> tuple[Path, list[Path], dict[str, str]]:
     """Discover inputs once for both model context and complete content identity."""
     from .execution_logs import is_native_log
     if not case_dir or not str(case_dir).strip():
@@ -224,7 +224,7 @@ def _input_paths(case_dir: str, *, protected_inputs=()) -> tuple[Path, list[Path
             relative = path.relative_to(root)
             if is_case_artifact(relative, directory=True, protected_inputs=protected_inputs):
                 continue
-            if name.startswith(".") and not is_declared_input(relative, protected_inputs):
+            if not include_hidden and name.startswith(".") and not is_declared_input(relative, protected_inputs):
                 omitted[path.relative_to(root).as_posix()] = "Hidden input not inspected"
             elif path.is_symlink():
                 omitted[path.relative_to(root).as_posix()] = "Symbolic link not inspected"
@@ -232,7 +232,7 @@ def _input_paths(case_dir: str, *, protected_inputs=()) -> tuple[Path, list[Path
                 kept.append(name)
         names[:] = kept
         for name in files:
-            if name.startswith(".") and not is_declared_input((parent / name).relative_to(root), protected_inputs):
+            if not include_hidden and name.startswith(".") and not is_declared_input((parent / name).relative_to(root), protected_inputs):
                 if parent != root or name not in _METADATA_NAMES:
                     omitted[(parent / name).relative_to(root).as_posix()] = "Hidden input not inspected"
                 continue
@@ -247,7 +247,7 @@ def _input_paths(case_dir: str, *, protected_inputs=()) -> tuple[Path, list[Path
 
 def case_input_digests(case_dir: str, *, protected_inputs=()):
     """Return full payload digests and paths that could not be compared."""
-    root, paths, omitted = _input_paths(case_dir, protected_inputs=protected_inputs)
+    root, paths, omitted = _input_paths(case_dir, protected_inputs=protected_inputs, include_hidden=True)
     digests = {}
     for path in paths:
         name = path.relative_to(root).as_posix()

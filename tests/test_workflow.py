@@ -82,6 +82,67 @@ def _solver_state(case, llm=None):
     return {**state, **load_case_files(state)}
 
 
+def test_reference_advice_checks_a_claimed_user_change_before_writing(tmp_path):
+    from services.input_writer import initial_write
+    from services.plan import build_reference_advice
+
+    target = dict(folder_name="0", file_name="U")
+    original = "internalField uniform (0.5 0 0);"
+    reference = ("<tutorials><directory_begin>directory name: 0\n<file_begin>file name: U\n"
+                 f"<file_content>{original}</file_content></file_end></directory_end></tutorials>")
+    answers = iter([
+        {"per_file": [{**target, "classification": "modify", "delta": "Set the initial velocity to zero",
+                       "change_basis": {"requirement_clauses": ["R2"]}}]},
+        {"per_file": [{**target, "classification": "copy"}]},
+    ])
+    client = SimpleNamespace(invoke=lambda *a, **kw: next(answers))
+    request = "Set the outlet pressure to zero."
+    advice = build_reference_advice(request, "", reference, [target], client)
+    initial_write(str(tmp_path), [target], request, reference, "solver", operations=[],
+                  similar_case_advice=advice.model_dump(), llm_service=client, config=Config())
+    assert (tmp_path / "0/U").read_text() == original
+
+
+def test_reference_copy_uses_the_writer_index_for_a_renamed_input(tmp_path):
+    from services.input_writer import initial_write
+    from services.plan import build_reference_advice
+
+    task = dict(folder_name="system", file_name="solverSettings")
+    reference = ("<tutorials><directory_begin>directory name: system\n"
+                 "<file_begin>file name: settings\n<file_content>value 3;\n"
+                 "</file_content></file_end></directory_end></tutorials>")
+    paths = iter(["tutorial/system/settings", "system/settings"])
+    prompts = []
+
+    def invoke(prompt, *args, **kwargs):
+        prompts.append(prompt)
+        return {"per_file": [{**task, "classification": "copy", "reference_file": next(paths)}]}
+
+    client = SimpleNamespace(invoke=invoke)
+    advice = build_reference_advice("Use the supplied settings.", "", reference, [task], client)
+    assert '<copy_sources>["system/settings"]</copy_sources>' in prompts[0]
+    assert "tutorial/system/settings is absent from copy_sources" in prompts[1]
+    initial_write(str(tmp_path), [task], "", reference, "solver", operations=[],
+                  similar_case_advice=advice.model_dump(), llm_service=client, config=Config())
+    assert (tmp_path / "system/solverSettings").read_text() == "value 3;\n"
+
+
+def test_initial_writer_copies_distinct_reference_paths_verbatim(tmp_path):
+    from services.input_writer import initial_write
+
+    bodies = {'.material': 'hidden\n\n\ncoefficients\n', 'material': 'visible\ncoefficients\n'}
+    tasks = [dict(folder_name=folder, file_name='data') for folder in bodies]
+    reference = '<tutorials>' + ''.join(
+        f'<directory_begin>directory name: {folder}\n<file_begin>file name: data\n'
+        f'<file_content>{body}</file_content></file_end></directory_end>'
+        for folder, body in bodies.items()) + '</tutorials>'
+    result = initial_write(str(tmp_path), tasks, 'Keep both input datasets', reference, 'solver',
+                           similar_case_advice={'per_file': [dict(task, classification='copy') for task in tasks]})
+    assert set(result['written_files']) == {f'{folder}/data' for folder in bodies}
+    for folder, body in bodies.items():
+        assert (tmp_path / folder / 'data').read_bytes() == body.encode()
+
+
 def test_runtime_repair_transfers_complete_selected_reference_input(tmp_path):
     from nodes.input_writer_node import input_writer_node
     from router_func import route_after_input_writer
@@ -282,10 +343,11 @@ def test_pending_physical_operations(mesh_services, tmp_path, monkeypatch):
     planner = importlib.import_module('nodes.solver_planner_node')
     monkeypatch.setattr(planner, "prepare_solver_context", lambda _: dict(
         dir_counts_str="", dir_structure_reference="", tutorial_reference=""))
-    monkeypatch.setattr(planner, "_build_advice", lambda *a: plans.SimilarCaseAdviceModel())
+    monkeypatch.setattr(planner, "build_reference_advice", lambda *a: plans.SimilarCaseAdviceModel())
 
     def plan(requirement, *args, **kwargs):
-        assert "setFields" in requirement
+        assert requirement == state["user_requirement"]
+        assert kwargs["case_context"]["pending_operations"] == operations
         return plans.OpenFOAMPlanModel(operations=operations, subtasks=[])
 
     monkeypatch.setattr(planner, "decompose_to_subtasks", plan)
@@ -550,6 +612,24 @@ def test_hpc_monitor_failure_cancels_and_confirms_before_returning(
         assert stop.value.reason == "hpc_job_state_unconfirmed"
     assert calls.count("sbatch") == calls.count("scancel") == 1
     assert calls.count("squeue") == 2
+
+
+def test_cancelled_queued_job_can_retry_identical_inputs(tmp_path, monkeypatch):
+    from nodes import hpc_runner_node as runner
+
+    state = _solver_state(tmp_path)
+    _put(tmp_path, "Allrun", "icoFoam\n")
+    _put(tmp_path, "system/controlDict", "application icoFoam;\n")
+    jobs = iter([dict(status="CANCELLED", executed=False, returncode=1),
+                 dict(status="COMPLETED", executed=True, returncode=0)])
+    monkeypatch.setattr(runner, "run_stage_hpc", lambda *args: next(jobs))
+    monkeypatch.setattr(runner, "check_logs_for_errors", lambda *a, **kw: [])
+    first = runner.hpc_runner_node(state)
+    assert first["error_logs"] and not first["solver_execution"]["executed"]
+    assert not first["failed_run_inputs"]
+    second = runner.hpc_runner_node({**state, **first})
+    assert second["solver_execution"]["executed"] and not second["error_logs"]
+    assert second["last_run_input_fingerprint"] == first["last_run_input_fingerprint"]
 
 
 def test_cancelled_mcp_run_keeps_case_locked_until_native_work_returns(tmp_path, monkeypatch):

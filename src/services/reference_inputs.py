@@ -1,6 +1,8 @@
 """Read bounded selected tutorial inputs, never external files or result fields."""
 
 import re
+from decimal import Decimal, InvalidOperation
+from .case_inputs import dictionary_primitive_entry
 from .case_paths import safe_case_relative_from_text, safe_case_relative_path
 
 
@@ -51,6 +53,53 @@ def reference_input_catalog(reference, max_bytes=64_000):
     except ValueError as error:
         result.update(files=[], file_index_error=str(error))
     return result
+
+
+def _primitive_text(body, name):
+    match = dictionary_primitive_entry(body, name)
+    return " ".join(match[1].split()) if match else ""
+
+
+def _uniform_components(value):
+    prefix, _, literal = value.partition(" ")
+    if prefix != "uniform" or not literal or len(literal) > 160:
+        return None
+    vector = literal.startswith("(") and literal.endswith(")")
+    parts = literal[1:-1].split() if vector else [literal]
+    if not parts or any(not re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", part)
+                        for part in parts):
+        return None
+    try:
+        return vector, tuple(Decimal(part) for part in parts)
+    except InvalidOperation:
+        return None
+
+
+def uniform_initial_differences(reference, foamfiles):
+    """Compare literal uniform fields in corresponding inputs, ignoring numeric formatting."""
+    try:
+        sources = reference_file_contents(reference or "")
+    except ValueError:
+        return []
+    differences = []
+    for item in foamfiles.list_foamfile:
+        path = "/".join(filter(None, (item.folder_name, item.file_name)))
+        source = sources.get(path)
+        if not source or "internalField" not in item.content or "internalField" not in source:
+            continue
+        try:
+            dims = _primitive_text(source, "dimensions")
+            if not dims or _primitive_text(item.content, "dimensions") != dims:
+                continue
+            before, actual = (_primitive_text(body, "internalField") for body in (source, item.content))
+        except ValueError:
+            continue  # Includes and nonliteral fields remain available for explicit inspection.
+        ref_value, case_value = map(_uniform_components, (before, actual))
+        if (ref_value and case_value and ref_value[0] == case_value[0]
+                and len(ref_value[1]) == len(case_value[1]) and ref_value != case_value):
+            differences.append({"file": path, "entry": "internalField", "dimensions": dims,
+                                "selected_reference": before, "current_input": actual})
+    return differences
 
 
 def read_reference_inputs(reference, requests, max_bytes=64_000):

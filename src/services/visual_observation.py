@@ -5,7 +5,6 @@ import json
 import gzip
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -14,8 +13,9 @@ from typing import Literal
 from pydantic import BaseModel, Field, FiniteFloat, model_validator
 
 from .case_paths import safe_case_path
+from .native_fields import field_dimensions, field_storage_root, read_cell_field, rounding_radius, saved_time_directory
 from .visualization import ensure_foam_file, run_pyvista_script
-from utils import run_openfoam_utility, run_owned_process, is_processor_dir
+from utils import run_openfoam_utility, run_owned_process, is_processor_dir, resolve_case_file
 
 
 VOLUME_MEASUREMENTS = {"volume_mean", "volume_integral", "volume_rms"}
@@ -50,7 +50,7 @@ class ObservationPlot(BaseModel):
                                      description="For patch_sum only: actual patch names listed in the selected region catalog")
     time: FiniteFloat | None = Field(description="A saved physical time; null uses the observation's alignment or latest for a single run")
     region: str | None = Field(description="Region path from the result catalog, or null for all regions")
-    component: int | None = Field(description="Vector component index; null uses magnitude")
+    component: int | None = Field(ge=0, description="Vector component index; null uses magnitude")
     derivative: Literal["none", "vorticity", "divergence"] = "none"
     origin: list[float] | None = Field(default=None, min_length=3, max_length=3,
                                      description="Slice origin or streamline seed center; null uses mesh center")
@@ -102,8 +102,8 @@ class ComparisonAlignment(BaseModel):
 
     @model_validator(mode="after")
     def ordered_window(self):
-        if self.time_window is not None and (self.basis != "physical_time" or self.time_window[0] >= self.time_window[1]):
-            raise ValueError("A time window requires physical_time and increasing endpoints")
+        if self.time_window is not None and (self.basis != "physical_time" or self.time_window[0] > self.time_window[1]):
+            raise ValueError("A time window requires physical_time and ordered inclusive endpoints")
         return self
 
 
@@ -148,22 +148,48 @@ class ObservationRequest(BaseModel):
         return self
 
 
-def _reader(case_dir):
+def readers_by_time(case_dir):
     import pyvista as pv
 
-    marker = ensure_foam_file(str(case_dir))
-    reader = pv.OpenFOAMReader(str(Path(case_dir) / marker))
-    reader.skip_zero_time = False
-    if any(path.is_dir() and is_processor_dir(path.name) for path in Path(case_dir).iterdir()):
-        parallel = pv.POpenFOAMReader(str(Path(case_dir) / marker))
+    directory = Path(case_dir)
+    # A checkpoint directory can have a different name from the original case.
+    marker = next((path for path in sorted(directory.glob("*.foam"))
+                   if not path.is_symlink() and path.is_file()), None)
+    if marker is None:
+        marker = directory / ensure_foam_file(str(directory))
+    readers = [pv.OpenFOAMReader(str(marker))]
+    if any(path.is_dir() and is_processor_dir(path.name) for path in directory.iterdir()):
+        parallel = pv.POpenFOAMReader(str(marker))
         parallel.case_type = "decomposed"
-        parallel.skip_zero_time = False
-        # Prefer reconstructed output on a tie; initial processor partitions
-        # must not hide a later serial result, or vice versa.
-        if max(parallel.time_values, default=float('-inf')) > max(reader.time_values, default=float('-inf')):
-            reader = parallel
-    reader.enable_all_cell_arrays()
-    return reader
+        readers.append(parallel)
+    by_time = {}
+    for reader in readers:
+        reader.skip_zero_time = False
+        reader.enable_all_cell_arrays()
+        for time in reader.time_values:
+            by_time.setdefault(time, []).append(reader)
+    if not by_time:
+        raise ValueError("No readable result times")
+    return by_time
+
+
+def select_result_reader(case_dir, by_time, time, fields=(), region=None):
+    """Prefer reconstructed output when it contains the requested saved fields."""
+    time = max(by_time) if time is None else time
+    if time not in by_time:
+        raise ValueError(f"Unavailable time {time}; available: {sorted(by_time)}")
+    candidates = by_time[time]
+    reader = candidates[0]
+    if len(candidates) > 1 and fields:
+        folder = "" if region in (None, "internalMesh") else region.removesuffix("/internalMesh")
+        for candidate in candidates:
+            root = field_storage_root(case_dir, getattr(candidate, "case_type", None) == "decomposed")
+            directory = saved_time_directory(root, time)
+            if directory and all(resolve_case_file(safe_case_path(directory, folder, field)).is_file() for field in fields):
+                reader = candidate
+                break
+    reader.set_active_time_value(time)
+    return reader, time
 
 
 def _regions(data, prefix=""):
@@ -198,7 +224,7 @@ def _boundary_patches(data, prefix=""):
 
 def _surface_fields(case_dir, time, region):
     root = Path(case_dir)
-    time_dir = next((p for p in root.iterdir() if p.is_dir() and _same_time(p.name, time)), None)
+    time_dir = saved_time_directory(root, time)
     if time_dir is None:
         return {}
     suffix = "" if region == "internalMesh" else region.removesuffix("/internalMesh")
@@ -217,11 +243,7 @@ def _surface_fields(case_dir, time, region):
             continue  # An unrelated unreadable file does not invalidate volume observations.
         if not re.search(r"\bclass\s+surfaceScalarField\s*;", header):
             continue
-        dimensions = re.search(r"\bdimensions\s*\[([^]]+)\]", header)
-        if dimensions:
-            found[path.name.removesuffix(".gz")] = {
-                "dimensions": [float(value) for value in dimensions.group(1).split()],
-                "source_file": str(path)}
+        found[path.name.removesuffix(".gz")] = {"dimensions": field_dimensions(header), "source_file": str(path)}
     return found
 
 
@@ -269,34 +291,39 @@ def _spatial_extrema(values, positions, association):
 
 def result_catalog(case_dir):
     """Discover actual output times, region geometry, and available field ranges."""
-    reader = _reader(case_dir)
-    times = list(reader.time_values)
-    if not times:
-        raise ValueError("No readable result times")
-    reader.set_active_time_value(times[-1])
-    data = reader.read()
-    regions = _regions(data)
-    patches = _boundary_patches(data)
-    if not regions:
-        raise ValueError("No readable internal volume mesh")
+    by_time = readers_by_time(case_dir)
+    times = sorted(by_time)
+    latest = times[-1]
     descriptions = {}
-    for name, mesh in regions.items():
-        centers = mesh.cell_centers().points
-        fields = {}
-        for field in mesh.array_names:
-            values = mesh[field]
-            cell_based = field in mesh.cell_data
-            fields[field] = {**_range(values),
-                "range_quantity": "scalar" if values.ndim == 1 else "stored_components",
-                "components": 1 if values.ndim == 1 else values.shape[1],
-                "spatial_support": _spatial_extrema(values, centers if cell_based else mesh.points,
-                                                     "cell_centers" if cell_based else "mesh_points")}
-        descriptions[name] = {"bounds": list(mesh.bounds), "cells": mesh.n_cells,
-               "patches": patches.get(name, []),
-               "saved_surface_fields": _surface_fields(case_dir, times[-1], name),
-               "fields": fields}
-    return {"times": times, "catalog_time": times[-1],
-            "storage": getattr(reader, "case_type", "reconstructed"), "regions": descriptions}
+    for reader in by_time[latest]:
+        reader.set_active_time_value(latest)
+        data = reader.read()
+        patches = _boundary_patches(data)
+        storage = getattr(reader, "case_type", "reconstructed")
+        field_root = field_storage_root(case_dir, storage == "decomposed")
+        for name, mesh in _regions(data).items():
+            region = descriptions.setdefault(name, {"bounds": list(mesh.bounds), "cells": mesh.n_cells,
+                "patches": patches.get(name, []), "saved_surface_fields": {}, "fields": {}})
+            for field, info in _surface_fields(field_root, latest, name).items():
+                region["saved_surface_fields"].setdefault(field, {**info, "storage": storage})
+            fields = region["fields"]
+            centers = None
+            for field in sorted(set(mesh.cell_data) | set(mesh.point_data)):
+                if field in fields:
+                    continue
+                cell_based = field in mesh.cell_data
+                values = mesh.cell_data[field] if cell_based else mesh.point_data[field]
+                if cell_based and centers is None:
+                    centers = mesh.cell_centers().points
+                fields[field] = {**_range(values), "storage": storage,
+                    "range_quantity": "scalar" if values.ndim == 1 else "stored_components",
+                    "components": 1 if values.ndim == 1 else values.shape[1],
+                    "spatial_support": _spatial_extrema(values, centers if cell_based else mesh.points,
+                                                         "cell_centers" if cell_based else "mesh_points")}
+    if not descriptions:
+        raise ValueError("No readable internal volume mesh")
+    return {"times": times, "catalog_time": latest,
+            "storage": getattr(by_time[latest][0], "case_type", "reconstructed"), "regions": descriptions}
 
 
 def inspect_result_catalog(case_dir):
@@ -315,7 +342,7 @@ def inspect_result_catalog(case_dir):
 def _native_case_copy(case_dir, output_dir, *, exclude):
     source = Path(case_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".native-", dir=output_dir) as scratch:
+    with tempfile.TemporaryDirectory(prefix=".native-") as scratch:
         clone = Path(scratch) / "case"
         shutil.copytree(source, clone, symlinks=False,
                         ignore=lambda directory, names: exclude.intersection(names)
@@ -323,17 +350,34 @@ def _native_case_copy(case_dir, output_dir, *, exclude):
         yield clone
 
 
-def _native_volume(case_dir, output_dir, spec, time, openfoam_target):
+def _reconstruct_fields(clone, fields, time, region, target):
+    """Gather saved partitions in scratch without an extra ASCII rounding step."""
+    run_openfoam_utility(["foamDictionary", "system/controlDict", "-entry", "writeFormat", "-set", "binary"],
+                         working_dir=str(clone), openfoam_target=target, timeout=60, inherit_process_group=True)
+    command = ["reconstructPar", "-time", str(time), "-fields", "(" + " ".join(fields) + ")",
+               "-noFunctionObjects"]
+    if time == 0:
+        command.append("-withZero")
+    if region and region != "internalMesh":
+        command.extend(["-region", region.removesuffix("/internalMesh")])
+    run_openfoam_utility(command, working_dir=str(clone), openfoam_target=target, timeout=60, inherit_process_group=True)
+
+
+def _native_volume(case_dir, output_dir, spec, time, openfoam_target, decomposed):
     """Let OpenFOAM expand native field syntax in a private export copy."""
     import pyvista as pv
 
     fields = " ".join(spec.saved_fields)
-    command = ["foamToVTK", "-time", str(time), "-fields", f"({fields})", "-ascii", "-noFunctionObjects"]
+    command = ["foamToVTK", "-time", str(time), "-fields", f"({fields})", "-noFunctionObjects"]
+    if openfoam_target == "foundation-v10":
+        command.append("-poly")
     if spec.region and spec.region != "internalMesh":
         command.extend(["-region", spec.region.removesuffix("/internalMesh")])
     with _native_case_copy(case_dir, output_dir, exclude={".foamagent", "VTK"}) as export_case:
+        if decomposed:
+            _reconstruct_fields(export_case, spec.saved_fields, time, spec.region, openfoam_target)
         result = run_openfoam_utility(command, working_dir=str(export_case), timeout=60,
-                                     openfoam_target=openfoam_target)
+                                     openfoam_target=openfoam_target, inherit_process_group=True)
         (output_dir / "export.log").write_text(result.stdout + result.stderr, encoding="utf-8")
         candidates = []
         for path in (export_case / "VTK").rglob("*"):
@@ -349,7 +393,7 @@ def _native_volume(case_dir, output_dir, spec, time, openfoam_target):
     return {spec.region or "internalMesh": mesh}
 
 
-def _native_patch_sum(case_dir, output_dir, spec, time, data, openfoam_target):
+def _native_patch_sum(case_dir, output_dir, spec, time, data, openfoam_target, decomposed):
     """Sum actual saved face values; never reconstruct flux or evolve the case."""
     regions = _regions(data)
     region = spec.region
@@ -362,7 +406,7 @@ def _native_patch_sum(case_dir, output_dir, spec, time, data, openfoam_target):
     patches = _boundary_patches(data).get(region, [])
     if not spec.patches or any(patch not in patches for patch in spec.patches):
         raise ValueError(f"patch_sum requires actual patch names; available: {patches}")
-    fields = _surface_fields(case_dir, time, region)
+    fields = _surface_fields(field_storage_root(case_dir, decomposed), time, region)
     if spec.field not in fields:
         raise ValueError(f"No saved surface-scalar field {spec.field} at {time}; available: {list(fields)}")
     functions = []
@@ -373,7 +417,7 @@ def _native_patch_sum(case_dir, output_dir, spec, time, data, openfoam_target):
  libs ("libfieldFunctionObjects.so");
  writeControl timeStep;
  writeInterval 1;
- writePrecision 12;
+ writePrecision 17;
  writeFields false;
  regionType patch;
  name {json.dumps(patch)};
@@ -386,10 +430,12 @@ def _native_patch_sum(case_dir, output_dir, spec, time, data, openfoam_target):
         command.extend(["-region", region.removesuffix("/internalMesh")])
     values = {}
     with _native_case_copy(case_dir, output_dir, exclude={".foamagent", "VTK", "postProcessing"}) as clone:
+        if decomposed:
+            _reconstruct_fields(clone, [spec.field], time, region, openfoam_target)
         (clone / "system/foamagentPatchSums").write_text(
             'FoamFile { format ascii; class dictionary; object foamagentPatchSums; }\nfunctions\n{\n'
             + ''.join(functions) + '}\n', encoding="utf-8")
-        result = run_openfoam_utility(command, working_dir=str(clone), timeout=60, openfoam_target=openfoam_target)
+        result = run_openfoam_utility(command, working_dir=str(clone), timeout=60, openfoam_target=openfoam_target, inherit_process_group=True)
         (output_dir / "postprocess.log").write_text(result.stdout + result.stderr, encoding="utf-8")
         if result.returncode:
             raise ValueError(f"Native patch measurement failed: {(result.stdout + result.stderr)[-4000:]}")
@@ -447,6 +493,7 @@ def _cell_profile_data(regions, spec):
     # Keep one transition marker per source cell or gap. A dense probe is not
     # additional computational resolution, and gaps must not be bridged.
     keep = np.r_[True, cells[1:] != cells[:-1]]
+    keep[-1] = True  # Preserve the full extent of the final cell or gap.
     cells, points, distance = cells[keep], points[keep], fractions[keep] * length
     centers = mesh.cell_centers().points
     sampled = [float(values[cell]) if cell >= 0 else None for cell in cells]
@@ -459,7 +506,7 @@ def _cell_profile_data(regions, spec):
                         "cell_ids": cells.tolist(), "values": sampled}}
 
 
-def _volume_measurement(regions, spec):
+def _volume_measurement(case_dir, reader, time, regions, spec, openfoam_target):
     """Integrate original volume-cell values, without point interpolation."""
     import numpy as np
 
@@ -469,14 +516,26 @@ def _volume_measurement(regions, spec):
     cells, selected_cells = 0, 0
     bounds = []
     selection = spec.volume_selection
-    for mesh in regions.values():
+    error_sum = 0.0
+    dimensions = None
+    reader_dtypes = {}
+    for region, mesh in regions.items():
         if spec.field not in mesh.cell_data:
             raise ValueError(f"No original volume-cell values for {spec.field}")
-        values = np.asarray(mesh.cell_data[spec.field], dtype=float)
+        values, units = read_cell_field(case_dir, reader, time, region, spec.field, mesh, openfoam_target)
+        if len(regions) > 1 and (units is None or (dimensions is not None and units != dimensions)):
+            raise ValueError("Could not establish common physical dimensions for the selected regions")
+        dimensions = units
+        reader_dtypes[region] = str(values.dtype)
+        error = rounding_radius(values)
+        values = values.astype(np.float64, copy=False)
         if values.ndim > 1:
             if spec.component is not None and not 0 <= spec.component < values.shape[1]:
                 raise ValueError(f"Invalid component for {spec.field}: {spec.component}")
-            values = np.linalg.norm(values, axis=1) if spec.component is None else values[:, spec.component]
+            if spec.component is None:
+                values, error = np.linalg.norm(values, axis=1), np.linalg.norm(error, axis=1)
+            else:
+                values, error = values[:, spec.component], error[:, spec.component]
         elif spec.component is not None:
             raise ValueError("A scalar field has no vector component")
         weights = np.asarray(mesh.compute_cell_sizes(length=False, area=False)["Volume"])
@@ -490,16 +549,23 @@ def _volume_measurement(regions, spec):
         domain_volume += float(weights.sum())
         spatial_volume += float(weights[selected].sum())
         if selection and selection.mask_field is not None:
-            mask = mesh.cell_data.get(selection.mask_field)
-            if mask is None or mask.ndim != 1 or not np.isfinite(mask[selected]).all():
+            mask, _ = read_cell_field(case_dir, reader, time, region, selection.mask_field, mesh, openfoam_target)
+            if mask.ndim != 1 or not np.isfinite(mask[selected]).all():
                 raise ValueError(f"Volume selection requires finite saved scalar cells for {selection.mask_field}")
             lower, upper = selection.mask_range
+            mask_error = rounding_radius(mask)
+            low, high = mask.astype(np.float64) - mask_error, mask.astype(np.float64) + mask_error
+            if np.any(selected & (low <= upper) & (high >= lower) & ((low < lower) | (high > upper))):
+                raise ValueError("Reader rounding prevents resolving the requested volume mask")
             selected &= (mask >= lower) & (mask <= upper)
         sampled_values = values[selected]
         if not np.isfinite(sampled_values).all():
             raise ValueError("Volume measurement requires finite selected field values")
+        sample_error = error[selected]
         if spec.kind == "volume_rms":
             sampled_values = sampled_values ** 2
+            sample_error = sample_error ** 2
+        error_sum += float(np.dot(sample_error, weights[selected]))
         integral += float(np.dot(sampled_values, weights[selected]))
         sampled_volume += float(weights[selected].sum())
         selected_cells += int(selected.sum())
@@ -512,146 +578,16 @@ def _volume_measurement(regions, spec):
     value = integral
     if spec.kind != "volume_integral":
         value /= sampled_volume
+        error_sum /= sampled_volume
         if spec.kind == "volume_rms":
             value = value ** 0.5
-    if not np.isfinite(value):
+            error_sum = error_sum ** 0.5
+    if not np.isfinite([value, error_sum]).all():
         raise ValueError("Volume measurement did not produce a finite value")
-    return {"value": value, "domain_volume": domain_volume, "cells": cells, "region_bounds": bounds,
+    return {"value": value, "reader_error_bound": error_sum, "reader_dtypes": reader_dtypes,
+            "field_dimensions": dimensions, "domain_volume": domain_volume, "cells": cells, "region_bounds": bounds,
             "spatial_volume": spatial_volume, "sampled_volume": sampled_volume, "selected_cells": selected_cells,
             "sampling_basis": "Original cells weighted by full cell volume. A box selects by cell center; a scalar mask uses saved cell values and can select different support in each run. Integral units are field units times mesh-coordinate units cubed."}
-
-
-def _volume_field_dimensions(case_dir, reader, time, spec):
-    root = Path(case_dir)
-    if getattr(reader, "case_type", None) == "decomposed":
-        root = root / "processor0"
-    directory = next((path for path in root.iterdir()
-                      if path.is_dir() and _same_time(path.name, time)), None)
-    if directory is None:
-        raise ValueError(f"No native field directory at time {time:g}")
-    region = "" if spec.region == "internalMesh" else spec.region.removesuffix("/internalMesh")
-    for suffix in ("", ".gz"):
-        path = safe_case_path(root, str(Path(directory.name) / region), spec.field + suffix)
-        if path.is_file():
-            opener = gzip.open if suffix else open
-            with opener(path, "rb") as stream:
-                header = stream.read(8192).decode("utf-8", errors="replace")
-            match = re.search(r"\bdimensions\s*\[([^]]+)\]\s*;", header)
-            if match:
-                dimensions = [float(value) for value in match[1].split()]
-                if len(dimensions) == 7 and all(abs(value) < float("inf") for value in dimensions):
-                    return dimensions
-    raise ValueError(f"Could not verify native dimensions of {spec.field} in {spec.region} at time {time:g}")
-
-
-def _field_frame(case_dir, spec):
-    import numpy as np
-
-    reader = _reader(case_dir)
-    time = reader.time_values[-1] if spec.time is None else spec.time
-    if time not in reader.time_values:
-        raise ValueError(f"Field comparison time {time:g} is not saved")
-    if spec.field not in reader.cell_array_names:
-        raise ValueError(f"No saved volume-cell field {spec.field}")
-    reader.set_active_time_value(time)
-    reader.disable_all_cell_arrays()
-    reader.enable_cell_array(spec.field)
-    mesh = _regions(reader.read()).get(spec.region)
-    if mesh is None or spec.field not in mesh.cell_data:
-        raise ValueError(f"No readable native cell values for {spec.field} in {spec.region}")
-    values = np.asarray(mesh.cell_data[spec.field], dtype=float)
-    if values.ndim == 1:
-        values = values[:, None]
-    if spec.component is not None:
-        if values.shape[1] == 1 or spec.component >= values.shape[1]:
-            raise ValueError(f"Invalid component for {spec.field}")
-        values = values[:, [spec.component]]
-    return mesh, values, time, _volume_field_dimensions(case_dir, reader, time, spec)
-
-
-def _matched_cell_change(sample, other, bounds, *, sample_is_baseline):
-    """Measure on one native mesh's cell centers, with a containment mask."""
-    import numpy as np
-
-    mesh, values = sample[:2]
-    other_mesh, other_values = other[:2]
-    points = mesh.cell_centers().points
-    weights = np.asarray(mesh.compute_cell_sizes(length=False, area=False)["Volume"])
-    if bounds is not None:
-        box = np.asarray(bounds).reshape(3, 2)
-        selected = np.all((points >= box[:, 0]) & (points <= box[:, 1]), axis=1)
-        points, values, weights = points[selected], values[selected], weights[selected]
-    if not len(points) or not np.isfinite(weights).all() or np.any(weights <= 0):
-        raise ValueError("Comparison region needs selected centers with finite, positive cell volumes")
-    indices = other_mesh.find_containing_cell(points)
-    contained = indices >= 0
-    matched = contained & np.isfinite(values).all(axis=1)
-    matched[contained] &= np.isfinite(other_values[indices[contained]]).all(axis=1)
-    result = {"selected_cells": len(points), "matched_cells": int(matched.sum()),
-              "outside_other_mesh_cells": int((~contained).sum()),
-              "nonfinite_pair_cells": int((contained & ~matched).sum()),
-              "sampled_volume_fraction": float(weights[matched].sum() / weights.sum())}
-    if not matched.any():
-        return result
-    left, right = values[matched], other_values[indices[matched]]
-    baseline, candidate = (left, right) if sample_is_baseline else (right, left)
-    w = weights[matched]
-    difference = candidate - baseline
-    def rms(data):
-        return float(np.sqrt(np.average(np.einsum("ij,ij->i", data, data), weights=w)))
-
-    delta, scale = rms(difference), max(rms(baseline), rms(candidate))
-    magnitudes = np.linalg.norm(difference, axis=1)
-    peak = int(magnitudes.argmax())
-    result.update(absolute_rms_change=delta, relative_rms_change=delta / scale if scale else None,
-                  normalization_rms=scale, maximum_change=float(magnitudes[peak]),
-                  maximum_change_location=points[matched][peak].tolist())
-    if difference.shape[1] == 1:
-        result["signed_mean_change"] = float(np.average(difference[:, 0], weights=w))
-    return result
-
-
-def _compare_completed_fields(sources, request):
-    spec = FieldComparison.model_validate(request)
-    frames = [(name, _field_frame(path, spec)) for name, path in sources]
-    pairs = []
-    complete = True
-    for (baseline_id, baseline), (candidate_id, candidate) in zip(frames, frames[1:]):
-        if baseline[3] != candidate[3] or baseline[1].shape[1] != candidate[1].shape[1]:
-            raise ValueError("Compared native fields have different dimensions or component shapes")
-        forward = _matched_cell_change(baseline, candidate, spec.bounds, sample_is_baseline=True)
-        reverse = _matched_cell_change(candidate, baseline, spec.bounds, sample_is_baseline=False)
-        complete &= all(item["selected_cells"] == item["matched_cells"] for item in (forward, reverse))
-        pairs.append({"baseline": baseline_id, "candidate": candidate_id,
-                      "times": [baseline[2], candidate[2]], "dimensions": baseline[3],
-                      "on_baseline_centers": forward, "on_candidate_centers": reverse})
-    return {"pairs": pairs, "complete_support": complete,
-            "basis": "On each mesh's selected native cell centers, sample the other mesh's containing cell. "
-                     "Use the sampling cells' original volume weights. The fraction measures sampled support, not exact "
-                     "overlap volume. Relative change divides by the larger paired RMS; null means both sampled fields are zero. "
-                     "Signed changes are candidate minus baseline. Mapping and spatial discretization can both affect the result."}
-
-
-def compare_completed_fields(case_dir, sources, spec):
-    """Isolate native readers and spatial lookup in the existing owned process runner."""
-    module_root = str(Path(__file__).resolve().parents[1])
-    script = (f"import sys, json\nsys.path.insert(0, {module_root!r})\n"
-              "from services.visual_observation import _compare_completed_fields\n"
-              "try:\n"
-              "    result = _compare_completed_fields(json.loads(sys.argv[1]), json.loads(sys.argv[2]))\n"
-              "except (OSError, ValueError, RuntimeError) as error:\n"
-              "    result = {'error': str(error)}\n"
-              "print(json.dumps(result, allow_nan=False))\n")
-    try:
-        result = run_owned_process([sys.executable, "-c", script, json.dumps(sources), spec.model_dump_json()],
-                                   cwd=case_dir, timeout=60, check=False, text=True)
-        if result.returncode:
-            return {"error": f"Native field comparison failed (exit {result.returncode}): {result.stderr[-1200:]}"}
-        return json.loads(result.stdout)
-    except subprocess.TimeoutExpired:
-        return {"error": "Native field comparison timed out"}
-    except (OSError, json.JSONDecodeError) as error:
-        return {"error": f"Native field comparison unavailable: {error}"}
 
 
 def _render(case_dir, output_dir, request, openfoam_target=""):
@@ -660,18 +596,16 @@ def _render(case_dir, output_dir, request, openfoam_target=""):
     import pyvista as pv
 
     request = ObservationRequest.model_validate(request)
-    reader = _reader(case_dir)
+    by_time = readers_by_time(case_dir)
     records = []
     output_dir = Path(output_dir)
     for index, spec in enumerate(request.plots):
-        time = reader.time_values[-1] if spec.time is None else spec.time
-        if time not in reader.time_values:
-            raise ValueError(f"Unavailable time {time}; available: {reader.time_values}")
-        reader.set_active_time_value(time)
+        reader, time = select_result_reader(case_dir, by_time, spec.time, spec.saved_fields, spec.region)
+        decomposed = getattr(reader, "case_type", None) == "decomposed"
         reader.disable_all_cell_arrays()
         native_logs = output_dir / f"native-{index:02d}"
         if spec.kind == "patch_sum":
-            metadata = _native_patch_sum(case_dir, native_logs, spec, time, reader.read(), openfoam_target)
+            metadata = _native_patch_sum(case_dir, native_logs, spec, time, reader.read(), openfoam_target, decomposed)
             import matplotlib
             matplotlib.use("Agg")
             import matplotlib.pyplot as plt
@@ -708,7 +642,17 @@ def _render(case_dir, output_dir, request, openfoam_target=""):
         except (RuntimeError, ValueError):
             if not spec.field:
                 raise
-            regions = _native_volume(case_dir, native_logs, spec, time, openfoam_target)
+            if spec.region is None:
+                names = list(_regions(reader.read()))
+                if not names:
+                    raise ValueError("Select a known internal region for native field export")
+            else:
+                names = [spec.region]
+            regions = {}
+            for index_in_case, name in enumerate(names):
+                regional = spec.model_copy(update={"region": name})
+                regions.update(_native_volume(case_dir, native_logs / f"region-{index_in_case}", regional,
+                                              time, openfoam_target, decomposed))
             reader_basis = "OpenFOAM foamToVTK in a private case copy"
         if spec.region is not None:
             if spec.region not in regions:
@@ -719,14 +663,14 @@ def _render(case_dir, output_dir, request, openfoam_target=""):
             matplotlib.use("Agg")
             import matplotlib.pyplot as plt
 
-            metadata = _volume_measurement(regions, spec)
+            metadata = _volume_measurement(case_dir, reader, time, regions, spec, openfoam_target)
             metadata.update(request=spec.model_dump(), actual_time=time,
                             regions=list(regions), reader=reader_basis)
             image = output_dir / f"plot-{index:02d}.png"
             fig, ax = plt.subplots(figsize=(8, 3))
             ax.axis("off")
             ax.text(0.05, 0.6, f"{spec.kind}: {spec.field}, component={spec.component}\n"
-                    f"value={metadata['value']:.12g}, t={time:g}\n"
+                    f"value={metadata['value']:.12g}, reader error ≤ {metadata['reader_error_bound']:.3g}, t={time:g}\n"
                     f"sampled cells={metadata['selected_cells']}/{metadata['cells']}, "
                     f"sampled volume={metadata['sampled_volume']:.9g}")
             fig.savefig(image, dpi=150, bbox_inches="tight")
@@ -801,15 +745,15 @@ def _render(case_dir, output_dir, request, openfoam_target=""):
             if not valid.any():
                 raise ValueError("The requested profile does not intersect the volume")
             fig, ax = plt.subplots()
-            ax.plot(profile["Distance"][valid], profile[scalar][valid])
+            samples = np.ma.array(profile[scalar], mask=~valid)
+            ax.plot(profile["Distance"], samples)
             if spec.color_limits is not None:
                 ax.set_ylim(spec.color_limits)
             metadata["color_limits"] = list(ax.get_ylim())
             ax.set(xlabel="Distance", ylabel=scalar_label, title=f"t={time:g}")
             fig.savefig(image, dpi=150, bbox_inches="tight")
             plt.close(fig)
-            metadata["samples"] = {"distance": profile["Distance"][valid].tolist(),
-                                   "values": profile[scalar][valid].tolist()}
+            metadata["samples"] = {"distance": profile["Distance"].tolist(), "values": samples.tolist()}
             metadata["plotted_range"] = _range(profile[scalar][valid])
         else:
             displayed = mesh
@@ -917,10 +861,10 @@ def observe_results(case_dir, request, relative_dir, *, protected_inputs=(), sou
     output_dir.mkdir(parents=True, exist_ok=True)
     payload = repr(json.dumps(request.model_dump()))
     module_root = str(Path(__file__).resolve().parents[1])
+    expected = [f"{relative_dir}/plot-{index:02d}.png" for index in range(len(request.plots))]
     script = (f"import sys, json\nsys.path.insert(0, {module_root!r})\n"
               f"from services.visual_observation import _render\n"
               f"_render({str(result_source or case_dir)!r}, {str(output_dir)!r}, json.loads({payload}), {openfoam_target!r})\n")
-    expected = [f"{relative_dir}/plot-{index:02d}.png" for index in range(len(request.plots))]
     success, _, errors = run_pyvista_script(
         str(case_dir), script, filename=f"{relative_dir}/render.py", expected_pngs=expected,
         protected_inputs=protected_inputs, source_input_dir=source_input_dir)

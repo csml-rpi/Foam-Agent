@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import List, Optional, Tuple, Any, Literal
 from pydantic import BaseModel, Field, model_validator
 from models import PlannedFileChange, StageOperation
-from .stage_plan import OPERATION_CONTRACT, MESH_STAGE_CONTRACT, mesh_operation_updates, replace_pending_tasks, resolve_file_tasks, script_commands, check_stage_operations, check_stage_script, operation_script_errors
+from .stage_plan import intervention_paths, OPERATION_CONTRACT, MESH_STAGE_CONTRACT, mesh_operation_updates, replace_pending_tasks, resolve_file_tasks, script_commands, check_stage_operations, check_stage_script, operation_script_errors
 from .case_paths import safe_case_relative_from_text, safe_case_relative_path, safe_case_path
 from .case_inputs import case_input_fingerprint, format_case_inputs, canonical_input_protections
 from openfoam_target import generation_contract
@@ -16,7 +16,7 @@ from utils import case_file_key, resolve_case_file
 from .execution_logs import declared_startup_inputs, check_execution_outputs, diagnostic_outputs
 from .run_hpc import hpc_execution_outputs
 from .solver_attempts import solver_attempt_contract
-from .structured_response import parse_response as _parse_review_response, invoke_validated_response as _validated_review_decision
+from .structured_response import invoke_validated_response
 from .review_policy import SOURCE_AUTHORITY_POLICY, CAUSAL_INTERVENTION_POLICY
 
 
@@ -111,19 +111,9 @@ REVIEWER_SYSTEM_PROMPT = (
     "naming the affected files and the hypothesis the next run will test. Numerical instability "
     "does not require proof of a unique root cause before trying a compatible change to "
     "unspecified numerical controls; explain the uncertainty and expected effect. "
-    "Match the trial to the current failure. When a solver times out while still making "
-    "progress without evidence of instability, estimate the throughput required to run "
-    "the full requested interval from the canonical start. Look first for an execution "
-    "plan that preserves the numerical problem, including the time controls, schemes and "
-    "tolerances. Inspect the actual target-version reference's run script and decomposition "
-    "inputs when available. If the reference workflow is compatible with the current case "
-    "and resources, retain its supported operation sequence and decomposition. Explain any "
-    "necessary departures using the current mesh, installed capabilities and user constraints. "
-    "For parallel execution, include decomposition, solver and reconstruction, and "
-    "account for load distribution and communication cost. If a prior trial fell short, "
-    "use its measured gain to justify or revise the next intervention. Changing accuracy "
-    "controls for throughput requires evidence of the cost it addresses and a credible "
-    "gain large enough to matter. "
+    "Diagnose a timeout using the execution plan, observed progress, available resources "
+    "and cost of a fresh run. Consider execution changes that preserve the requested solution. "
+    "Support changes to numerical accuracy with evidence about cost and accuracy. "
     "A stability trial must preserve physical initial and boundary conditions, material laws, "
     "geometry and the requested time range. Adjust numerical controls instead. Change physical "
     "inputs only when evidence demonstrates a mismatch with the user requirement or target "
@@ -151,11 +141,9 @@ REVIEWER_SYSTEM_PROMPT = (
 
 STOP_AUDIT_PROMPT = (
     "Reconsider the proposed stop against the actual inputs, failure and user constraints. "
-    "For a progressing timed-out solve, assess feasible execution changes with the same physical "
-    "and numerical inputs. Check the inspected mesh, resource allowance and native execution plan "
-    "for a supported decomposition or other measurable change in throughput. Tutorial resource "
-    "choices are evidence, while explicit user limits remain binding. Retain stop if the evidence "
-    "supports no justified intervention. Otherwise return one concrete correction and its test."
+    "Check for an overlooked feasible intervention supported by the current files, native "
+    "execution evidence and available resources. Retain stop if none is justified. Otherwise "
+    "return one concrete correction and the observation that will test it."
 )
 
 
@@ -429,7 +417,16 @@ def _review_stage(state, stage, schema):
         "input_changes": state.get("last_repair"),
         "operations": state[stage + "_operations"], "outcome": None,
     })
-    decision, details = _validated_review_decision(
+    study = state.get("visual_review_study") or {}
+    pending = study.get("pending")
+    trial = study["experiments"][pending] if pending is not None else None
+    if trial is not None:
+        scope = {"plan": trial["plan"], "editable_inputs": trial["declared_inputs"]}
+        user += "\n<active_experiment>" + json.dumps(scope, ensure_ascii=False) + "</active_experiment>"
+        system += (" The failed run is a predeclared experiment. Repair its implementation within "
+                   "the declared change and invariants. If a different intervention is necessary, "
+                   "stop this trial so the workflow can restore the selected simulation.")
+    decision, details = invoke_validated_response(
         state["llm_service"], user, system, schema, stage + "_review")
     if decision is None:
         history.append({**observed_attempt, "decision": None, "response_error": details})
@@ -443,7 +440,7 @@ def _review_stage(state, stage, schema):
     if decision.action == "stop":
         proposed_stop = decision.model_dump()
         observed_attempt["proposed_stop"] = proposed_stop
-        reconsidered, audit_error = _validated_review_decision(
+        reconsidered, audit_error = invoke_validated_response(
             state["llm_service"], user + "\n<proposed_stop>" + json.dumps(proposed_stop, ensure_ascii=False)
             + "</proposed_stop>", system + "\n" + STOP_AUDIT_PROMPT, schema, stage + "_stop_audit")
         if reconsidered is not None:
@@ -459,6 +456,13 @@ def _review_stage(state, stage, schema):
         error_logs=errors, review_analysis=payload, applied_changes=state.get("last_repair"),
         omitted_files=omitted, source_inputs=source_context,
     )
+    if trial is not None and decision.action != "stop":
+        outside = intervention_paths(decision, stage, state[stage + "_operations"]) - set(trial["declared_inputs"])
+        if outside:
+            journal.append("experiment_repair_outside_plan", stage=stage, paths=sorted(outside))
+            return {**initial_review_exit, stage + "_review_history": history, "loop_count": next_loop,
+                    "workflow_status": "failed", "termination_reason": "experiment_repair_outside_plan",
+                    "workflow_message": "Repair would change inputs outside the comparison: " + ", ".join(sorted(outside))}
     result = {**initial_review_exit, **apply_stage_decision(state, stage, decision)}
     result.update({stage + "_review_history": history, "loop_count": next_loop,
                    "repair_source": "runtime"})
@@ -530,13 +534,4 @@ def apply_stage_decision(state, stage, decision):
 
 def _reviewer_system_prompt(openfoam_target: str) -> str:
     """Use the same target contract as generation, rewriting and static review."""
-    contract = generation_contract(openfoam_target)
-    if openfoam_target == "foundation":
-        contract += (
-            " In Foundation v10 RunFunctions, runParallel reads its rank count from "
-            "system/decomposeParDict by default. A helper flag such as -np precedes "
-            "the executable; arguments after the executable are passed directly to the solver. "
-            "Keep the dictionary and command consistent, using the dictionary as the rank source "
-            "when the reference uses that convention."
-        )
-    return REVIEWER_SYSTEM_PROMPT + "\n" + contract
+    return REVIEWER_SYSTEM_PROMPT + "\n" + generation_contract(openfoam_target)

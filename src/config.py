@@ -1,7 +1,7 @@
 from logger import print
 # config.py
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from openfoam_target import normalise_openfoam_target
@@ -21,9 +21,9 @@ class Config:
     recursion_limit: int | None = None
     execution_mode: str = "careful"
     max_static_review_retries: int = 10  # Shared by both initial stage reviews
-    enable_visual_review: bool = True
-    max_visual_review_reruns: int = 3
-    max_visual_review_observations: int = 6  # Per successfully executed result
+    enable_visual_review: bool = field(default=True, kw_only=True)
+    max_visual_review_reruns: int = field(default=5, kw_only=True)
+    max_visual_review_observations: int = field(default=6, kw_only=True)  # Per successfully executed result
     # Input writer generation mode:
     # - "sequential_dependency": generate files sequentially; use already-generated files as context to enforce consistency.
     # - "parallel_no_context": generate files in parallel without cross-file context (faster, may need more reviewer iterations).
@@ -97,8 +97,11 @@ class Config:
             raise ValueError("input_writer_generation_mode must be sequential_dependency or parallel_no_context.")
         if not isinstance(self.max_static_review_retries, int) or self.max_static_review_retries < 0:
             raise ValueError("max_static_review_retries must be a non-negative integer.")
-        if self.max_visual_review_reruns < 0 or self.max_visual_review_observations < 1:
-            raise ValueError("Visual review requires non-negative reruns and at least one observation.")
+        if not isinstance(self.enable_visual_review, bool):
+            raise ValueError("enable_visual_review must be a boolean.")
+        if (type(self.max_visual_review_reruns) is not int or self.max_visual_review_reruns < 0
+                or type(self.max_visual_review_observations) is not int or self.max_visual_review_observations < 1):
+            raise ValueError("Visual review requires integer budgets with non-negative reruns and at least one observation.")
 
         def _env_nonempty(key: str) -> str | None:
             v = os.getenv(key)

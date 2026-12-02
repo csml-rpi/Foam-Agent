@@ -257,6 +257,19 @@ def check_stage_script(case_dir, operations, stage):
     return []
 
 
+def intervention_paths(decision, stage, existing_operations=()):
+    """Canonical inputs a proposed file or program edit would touch."""
+    paths = {case_file_key(task.file) for task in decision.target_files if task.task_action == "write"}
+    if decision.action == "repair_mesh" or (stage == "mesh" and decision.operation_request):
+        paths.add("Allmesh")
+    if decision.operations is not None:
+        proposed = [(op.executor, op.command) for op in decision.operations]
+        existing = [(op["executor"], op["command"]) for op in existing_operations]
+        if proposed != existing:
+            paths.add("Allmesh" if stage == "mesh" else "Allrun")
+    return paths
+
+
 def stage_outcome(state, stage, result):
     """Attach the native outcome to this stage's latest diagnostic attempt."""
     history = list(state[stage + '_review_history'])

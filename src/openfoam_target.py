@@ -176,6 +176,8 @@ def generation_contract(openfoam_fork: str) -> str:
     if fork == "foundation":
         constraints = [
             "The target runtime is Foundation OpenFOAM v10 from openfoam.org.",
+            "When using Foundation v10 RunFunctions, runParallel reads ranks from decomposeParDict. "
+            "Place any helper options before the application and solver arguments after it.",
             "Use only Foundation OpenFOAM v10 solver, file, field, dictionary, and boundary-condition conventions.",
             "Do not use or mix in ESI/OpenCFD openfoam.com conventions from versioned releases such as v20xx, v21xx, v22xx, v23xx, or v24xx.",
             "If a reference case conflicts with Foundation OpenFOAM v10, ignore the conflicting syntax and follow Foundation v10.",

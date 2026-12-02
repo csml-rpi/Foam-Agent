@@ -10,6 +10,7 @@ import tempfile
 from logger import active_log_paths, print
 from .case_paths import safe_case_path
 from .case_workspace import CaseWorkspace
+from .result_delivery import publish_result
 from .review_history import ReviewHistory
 
 
@@ -131,6 +132,7 @@ def restore_visual_checkpoint(state):
             shutil.copytree(state['case_input_source_dir'], archive / 'inputs', symlinks=True)
         (archive / 'failure.json').write_text(json.dumps(failure, indent=2, default=str), encoding='utf-8')
         restored = select_visual_checkpoint(state, checkpoint)
+        publish_result(restored, f"run-{checkpoint['round']:03d}", review_status="unresolved")
         case = Path(state['case_dir'])
         message = 'The visual correction did not produce a verified replacement; the previous completed result was restored.'
         if reason == 'visual_review_repair_unverified' and failure['workflow_message']:
@@ -146,7 +148,7 @@ def restore_visual_checkpoint(state):
         if study is not None and study.get('pending') is not None:
             experiment = study['experiments'][study['pending']]
             experiment.update(failure=failure, failed_candidate=str(archive),
-                              selected_run=experiment['baseline'])
+                              selected_run=report['selected_run'])
             study['pending'] = None
             safe_case_path(case, '.foamagent/visual-review', 'study.json').write_text(
                 json.dumps(study, indent=2, default=str), encoding='utf-8')

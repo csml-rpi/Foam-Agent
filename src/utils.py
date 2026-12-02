@@ -6,12 +6,7 @@ import subprocess
 import os
 import signal
 from typing import Optional, Any, Type, TypedDict, List, Dict, Callable
-from pydantic import BaseModel, Field
-from langchain.chat_models import init_chat_model
-from langchain_community.vectorstores import FAISS
-from langchain_openai.embeddings import OpenAIEmbeddings
-import tiktoken
-from langchain_anthropic import ChatAnthropic
+from pydantic import BaseModel, Field, ValidationError
 from pathlib import Path
 import requests
 import time
@@ -27,11 +22,6 @@ except ImportError:
     _AWS_CLIENT_ERRORS = ()
 else:
     _AWS_CLIENT_ERRORS = (ClientError,)
-
-try:
-    from langchain_huggingface import HuggingFaceEmbeddings
-except ImportError:
-    HuggingFaceEmbeddings = None
 
 
 FAISSCacheKey = tuple[str, str, str, str]
@@ -58,12 +48,15 @@ def get_embedding_model(config: Optional[Config] = None):
     model = cfg.embedding_model
 
     if provider == "openai":
+        from langchain_openai.embeddings import OpenAIEmbeddings
         return OpenAIEmbeddings(model=model)
     if provider == "huggingface":
-        if HuggingFaceEmbeddings is None:
+        try:
+            from langchain_huggingface import HuggingFaceEmbeddings
+        except ImportError as exc:
             raise ImportError(
                 "langchain-huggingface is not installed. Please install it to use HuggingFace embeddings."
-            )
+            ) from exc
         model_path = getattr(cfg, "embedding_model_path", "")
         kwargs = {"model_kwargs": {"local_files_only": True}} if model_path else {}
         return HuggingFaceEmbeddings(model_name=model_path or model, **kwargs)
@@ -86,6 +79,8 @@ def load_faiss_dbs(config: Optional[Config] = None):
     db_path = base_dir / model_dir_name
 
     print(f"Loading FAISS indices from: {db_path} with model: {cfg.embedding_model}")
+
+    from langchain_community.vectorstores import FAISS
 
     dbs = {}
     indices = [
@@ -134,6 +129,15 @@ class FoamfilePydantic(BaseModel):
 class FoamPydantic(BaseModel):
     list_foamfile: List[FoamfilePydantic] = Field(description="List of OpenFOAM configuration files")
 
+def _validate_response_json(schema, raw):
+    try:
+        return schema.model_validate_json(raw)
+    except ValidationError as error:
+        # The caller can correct a nested measurement while preserving the full decision.
+        error.response_text = raw
+        raise
+
+
 class _CodexResponsesWrapper:
     """Wrapper for an OpenAI Responses-compatible endpoint.
 
@@ -175,6 +179,8 @@ class _CodexResponsesWrapper:
         self._instructions = instructions
         self._stream = stream
         self._credentials = credentials
+        import tiktoken
+
         # Token counting (best-effort). Exact tokenization may differ by model.
         # We default to a modern tokenizer; adjust if you need model-specific counting.
         try:
@@ -209,7 +215,7 @@ class _CodexResponsesWrapper:
                 raw = getattr(resp, "content", "")
                 if not raw.strip():
                     raise ValueError("Empty response; expected JSON")
-                return pydantic_obj.model_validate_json(raw)
+                return _validate_response_json(pydantic_obj, raw)
 
         return _StructuredWrapper()
 
@@ -576,12 +582,14 @@ class LLMService:
                 max_tokens=8192
             )
         elif self.model_provider.lower() == "anthropic":
+            from langchain_anthropic import ChatAnthropic
             self.llm = ChatAnthropic(
                 model=self.model_version,
                 temperature=self.temperature
             )
         elif self.model_provider.lower() == "openai":
             # Usage-based API access (requires OPENAI_API_KEY or equivalent OpenAI SDK config)
+            from langchain.chat_models import init_chat_model
             self.llm = init_chat_model(
                 self.model_version,
                 model_provider=self.model_provider,
@@ -859,7 +867,7 @@ class LLMService:
                         if t.startswith("```"):
                             t = re.sub(r"^```[a-zA-Z0-9_-]*\n?", "", t)
                             t = re.sub(r"\n?```\s*$", "", t).strip()
-                        response = pydantic_obj.model_validate_json(t)
+                        response = _validate_response_json(pydantic_obj, t)
                     else:
                         structured_messages = list(messages)
                         if method == "json_mode":
@@ -1038,6 +1046,8 @@ class GraphState(TypedDict):
     visual_review_report: Optional[dict]
     visual_review_history: List[dict]
     visual_review_reruns: int
+    workflow_id: str
+    delivered_case_dir: Optional[str]
     visual_review_checkpoint: Optional[dict]
     visual_review_study: Optional[dict]
     # HPC-related fields
@@ -1485,6 +1495,7 @@ def run_openfoam_utility(
     working_dir: str,
     timeout: int,
     openfoam_target: str = "",
+    inherit_process_group: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """Execute one OpenFOAM utility with the requested native runtime.
 
@@ -1501,8 +1512,15 @@ def run_openfoam_utility(
         "text": True,
         "timeout": timeout,
     }
+    # A reader/render worker already has an owned process group. Keep native
+    # helpers in it so the outer deadline also terminates its descendants.
+    if inherit_process_group:
+        run_kwargs["capture_output"] = True
+        runner = subprocess.run
+    else:
+        runner = run_owned_process
     if openfoam_target not in {"foundation-v10", "esi-v2006"}:
-        return run_owned_process(command, **run_kwargs)
+        return runner(command, **run_kwargs)
 
     openfoam_dir = os.getenv("WM_PROJECT_DIR")
     if not openfoam_dir:
@@ -1525,7 +1543,7 @@ def run_openfoam_utility(
         'esac; '
         'exec "${foamagent_command[@]}"'
     )
-    return run_owned_process(
+    return runner(
         [
             "bash",
             "-c",
