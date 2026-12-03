@@ -23,6 +23,8 @@ _TITLES = {
     "local_runner": "Run solver locally", "hpc_runner": "Run solver on HPC",
     "mesh_reviewer": "Diagnose mesh failure", "solver_reviewer": "Diagnose solver failure",
     "visualization": "Visualize results",
+    "visual_review": "Review result images",
+    "delivery": "Select completed result",
 }
 _FIELDS = {
     "preparation": ("case_origin", "case_context"),
@@ -31,6 +33,7 @@ _FIELDS = {
     "input_writer": ("written_files", "updated_files", "file_diffs"),
     "static_review": ("static_review_report",),
     "visualization": ("pyvista_visualization", "visualization_error"),
+    "visual_review": ("visual_review_report", "visual_review_reruns"),
 }
 _LABELS = {"user": "User requirement", "input": "Supplied input",
            "reference": "Tutorial reference", "inferred": "Model assumption"}
@@ -114,7 +117,7 @@ def _details(name, state, update):
         fields = ("mesh_info", "mesh_execution", "static_review_report", "written_files", "updated_files", "file_diffs")
     elif name.endswith("_runner"):
         fields = ("solver_execution", "job_id")
-    source = update if (name in {"input_writer", "static_review", "visualization"}
+    source = update if (name in {"input_writer", "static_review", "visualization", "visual_review"}
                         or name.endswith(("_meshing", "_runner"))) else state
     details = {key: source[key] for key in fields if source.get(key) is not None}
     if name == "meshing_planner":
@@ -215,6 +218,8 @@ class WorkflowReport:
         execution = ("Completed" if runners[-1]["status"] == "completed" else "Unsuccessful") if runners else "Not reached"
         summary = {"workflow": outcome.replace("_", " ").capitalize(), "last_solver_attempt": execution,
                    "physical_correctness": "Not assessed by this report"}
+        if state.get("visual_review_report"):
+            summary["physical_correctness"] = "Visual review: " + state["visual_review_report"]["action"] + " (model assessment)"
         stopped = ""
         if error or state.get("termination_reason"):
             stopped = '<p class="attention">Stopped: ' + escape(str(error or state["termination_reason"])) + '</p>'
@@ -242,6 +247,10 @@ class WorkflowReport:
                       directory / "static_review_references.json"]
         if state.get("case_dir"):
             candidates.extend(Path(state["case_dir"]) / name for name in ("similar_case.txt", "Allrun.out", "Allrun.err"))
+            candidates.append(Path(state["case_dir"]) / ".foamagent/visual-review/final.json")
+            for record in state.get("visual_review_history", []):
+                candidates.append(Path(state["case_dir"]) / f".foamagent/visual-review/round-{record['round']:03d}/report.json")
+                candidates.extend(Path(item["output_path"]) for item in record["artifacts"])
         for candidate in candidates:
             try:
                 candidate = safe_case_path(candidate.parent, "", candidate.name)
@@ -262,7 +271,7 @@ class WorkflowReport:
             'successful execution alone does not establish physical correctness.</p>'
             f'<div class="panel overview">{_value(summary)}{stopped}</div>'
             f'<p class="meta">Started {escape(self.started)} · {monotonic() - self.clock:.2f} s</p>'
-            f'<p class="meta">Case: {escape(str(state.get("case_dir") or "Not recorded"))}</p>'
+            f'<p class="meta">Case: {escape(str(state.get("delivered_case_dir") or state.get("case_dir") or "Not recorded"))}</p>'
             f'<details class="panel"><summary>User requirement</summary>{_value(self.requirement or state.get("user_requirement"))}</details>'
             '<h2>Execution path</h2><p class="meta">Actual order, including retries. Expand a step to inspect its evidence.</p>'
             f'<nav class="path" aria-label="Execution path">{"".join(path)}</nav>'

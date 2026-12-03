@@ -78,14 +78,14 @@ def route_after_meshing_planner(state: GraphState) -> Literal["standard_meshing"
 def route_after_solver_planner(state: GraphState):
     """Successful solver planning hands physical files to the writer."""
     if state.get("workflow_status") == "failed":
-        return END
+        return _route_stop(state)
     return "meshing_planner" if state.get("repairing_mesh") else "input_writer"
 
 
 def route_after_meshing(state: GraphState):
     """Plan the solver after initial meshing; preserve pending repairs on retries."""
     if state.get("termination_reason"):
-        return END
+        return _route_stop(state)
     if state.get("error_logs"):
         return "mesh_reviewer"
     if state.get("repair_source") == "static_review" and state.get("static_review_stage") == "mesh":
@@ -98,8 +98,8 @@ def route_after_input_writer(state: GraphState):
     Route after input_writer node based on whether user wants to run on HPC.
     Prefer solver-planner-cached decisions to avoid repeated LLM routing jitter.
     """
-    if state.get("termination_reason") == "repair_made_no_progress":
-        return END
+    if state.get("termination_reason"):
+        return _route_stop(state)
 
     if state.get("error_logs"):
         return "solver_reviewer"
@@ -119,7 +119,7 @@ def _route_execution(state: GraphState):
 
 def route_after_static_review(state: GraphState):
     if state.get("termination_reason") or state.get("workflow_status") == "failed":
-        return END
+        return _route_stop(state)
     if state.get("repair_source") == "static_review":
         return "meshing_planner" if state.get("repairing_mesh") else "input_writer"
     return _route_runner(state)
@@ -141,10 +141,16 @@ def _route_runner(state: GraphState):
 
 def route_after_runner(state: GraphState):
     if state.get("termination_reason"):
-        return END
+        return _route_stop(state)
     if state.get("error_logs") and len(state["error_logs"]) > 0:
         return "solver_reviewer"
 
+    if state["config"].enable_visual_review:
+        return "visual_review"
+    return "delivery"
+
+
+def route_final_visualization(state):
     requires_visualization = state.get("requires_visualization")
     if requires_visualization is None:
         requires_visualization = llm_requires_visualization(state)
@@ -152,6 +158,25 @@ def route_after_runner(state: GraphState):
 
     if requires_visualization:
         return "visualization"
+    return END
+
+
+def route_after_visual_review(state):
+    action = (state.get("visual_review_report") or {}).get("action")
+    if action == "repair" and not state.get("termination_reason"):
+        return "meshing_planner" if state.get("repairing_mesh") else "input_writer"
+    return "delivery"
+
+
+def _route_stop(state):
+    return "delivery" if state.get("visual_review_checkpoint") or state.get("visual_review_report") else END
+
+
+def route_after_delivery(state):
+    execution = state.get("solver_execution") or {}
+    if (state.get("workflow_status") in {"success", "partial_success"}
+            and execution.get("executed") and not execution.get("error_logs") and not state.get("error_logs")):
+        return route_final_visualization(state)
     return END
 
 def route_after_preparation(state: GraphState):
@@ -163,16 +188,16 @@ def route_after_preparation(state: GraphState):
 
 def route_after_reviewer(state: GraphState):
     """Use the same file-rewrite loop for generated and imported cases."""
-    if state.get("termination_reason") in {"repair_made_no_progress", "mesh_review_stopped", "solver_review_stopped", "invalid_review_response"}:
-        return END
+    if state.get("termination_reason"):
+        return _route_stop(state)
     loop_count = state.get("loop_count", 0)
     if loop_count >= state["config"].max_loop:
         print(f"<router>Maximum loop count ({state['config'].max_loop}) reached.</router>")
-        if state.get("repairing_mesh"):
-            return END
-        return "visualization" if state.get("requires_visualization") else END
+        return _route_stop(state)
 
     print(f"<router>Loop {loop_count}: Continuing to fix errors.</router>")
     if state.get("repairing_mesh"):
         return "meshing_planner"
+    if state.get('requires_input_writer') is False:
+        return _route_runner(state)
     return "input_writer"

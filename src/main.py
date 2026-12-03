@@ -1,5 +1,6 @@
 from logger import print
 from typing import Optional
+from uuid import uuid4
 from langgraph.graph import StateGraph, START, END
 import argparse
 from pathlib import Path
@@ -20,6 +21,7 @@ from nodes.mesh_reviewer_node import mesh_reviewer_node
 from nodes.solver_reviewer_node import solver_reviewer_node
 from nodes.static_review_node import static_review_node
 from nodes.visualization_node import visualization_node
+from nodes.visual_review_node import visual_review_node
 from nodes.hpc_runner_node import hpc_runner_node
 from nodes.preparation_node import preparation_node
 from router_func import (
@@ -31,10 +33,15 @@ from router_func import (
     route_after_runner,
     route_after_reviewer,
     route_after_static_review,
+    route_after_visual_review,
+    route_after_delivery,
 )
 from logger import close_logging, logging_context
 from services.plan import DEFAULT_IMPORTED_REQUIREMENT
 from services.workflow_report import WorkflowReport
+from services.result_delivery import selected_result
+from services.visual_checkpoint import restore_visual_checkpoint, restore_interrupted_visual_trial
+from services.visual_review import finalize_visual_delivery
 
 
 def workflow_exit_code(state: GraphState) -> int:
@@ -57,6 +64,8 @@ def create_foam_agent_graph(report: Optional[WorkflowReport] = None) -> StateGra
         "local_runner": local_runner_node, "hpc_runner": hpc_runner_node,
         "mesh_reviewer": mesh_reviewer_node, "solver_reviewer": solver_reviewer_node,
         "static_review": static_review_node, "visualization": visualization_node,
+        "visual_review": visual_review_node,
+        "delivery": deliver_result,
         "preparation": preparation_node,
     }.items():
         workflow.add_node(name, report.observe(name, node) if report else node)
@@ -73,10 +82,18 @@ def create_foam_agent_graph(report: Optional[WorkflowReport] = None) -> StateGra
     workflow.add_conditional_edges("mesh_reviewer", route_after_reviewer)
     workflow.add_conditional_edges("solver_reviewer", route_after_reviewer)
     workflow.add_conditional_edges("static_review", route_after_static_review)
+    workflow.add_conditional_edges("visual_review", route_after_visual_review)
+    workflow.add_conditional_edges("delivery", route_after_delivery)
     workflow.add_conditional_edges("preparation", route_after_preparation)
     workflow.add_edge("visualization", END)
     
     return workflow
+
+
+def deliver_result(state):
+    """Resolve the final selected case before any user-requested visualization."""
+    return finalize_visual_delivery(restore_visual_checkpoint(state))
+
 
 def initialize_state(
     user_requirement: str,
@@ -94,6 +111,7 @@ def initialize_state(
     llm_service = None
     state = GraphState(
         user_requirement=user_requirement,
+        workflow_id=uuid4().hex,
         config=config,
         case_dir="",
         case_name="",
@@ -142,7 +160,14 @@ def initialize_state(
         static_review_stage=None,
         requires_hpc=None,
         requires_visualization=requires_visualization,
+        visual_review_report=None,
+        visual_review_history=[],
+        visual_review_reruns=0,
+        visual_review_checkpoint=None,
+        visual_review_study=None,
         job_id=None,
+        mesh_jobs=[],
+        solver_jobs=[],
         cluster_info=None,
         slurm_script_path=None,
         termination_reason=None,
@@ -201,9 +226,14 @@ def main(
         # Invoke the graph
         result = app.invoke(initial_state, config={"recursion_limit": config.workflow_recursion_limit})
 
+        if result.get("case_dir") and result.get("workflow_id"):
+            selected = selected_result(result["case_dir"], result["workflow_id"])
+            if selected is not None:
+                result["delivered_case_dir"] = str(selected)
+                print(f"<delivered_case>{selected}</delivered_case>")
         termination_reason = result.get("termination_reason")
         if result.get("workflow_status") == "partial_success":
-            print("<workflow_end>Simulation completed successfully, but visualization failed.</workflow_end>")
+            print(f"<workflow_end>Simulation executed; workflow incomplete: {result.get('workflow_message') or termination_reason}</workflow_end>")
         elif termination_reason:
             print(
                 "<workflow_end>Workflow stopped without completing successfully: "
@@ -220,6 +250,8 @@ def main(
 
     except BaseException as e:
         failure = e
+        if result is None:
+            result = restore_interrupted_visual_trial(report.state, e)
         print(f"<workflow_error>{e}</workflow_error>")
         raise
     finally:
@@ -244,6 +276,10 @@ if __name__ == "__main__":
     parser.add_argument(
         "--max_static_review_retries", type=int, default=10,
         help="Static repair rounds shared by initial mesh/solver reviews (default: 10), independent of max_loop.",
+    )
+    parser.add_argument(
+        "--visual_review", action=argparse.BooleanOptionalAction, default=True,
+        help="Review actual result images after successful execution (default: enabled).",
     )
     parser.add_argument(
         "--prompt_path",
@@ -315,6 +351,7 @@ if __name__ == "__main__":
             execution_mode=args.execution_mode,
             input_writer_generation_mode=args.input_writer_generation_mode,
             max_static_review_retries=args.max_static_review_retries,
+            enable_visual_review=args.visual_review,
         )
     except ValueError as exc:
         parser.error(str(exc))

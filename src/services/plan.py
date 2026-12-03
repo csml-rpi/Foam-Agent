@@ -1,16 +1,20 @@
 from logger import print
 import os
 import re
+import json
 from typing import Dict, Any, List, Tuple, Optional, Literal
 from pathlib import Path
-from pydantic import BaseModel, Field
-from utils import retrieve_faiss, parse_directory_structure, save_file, read_case_text
+from pydantic import BaseModel, Field, ValidationInfo, model_validator
+from .structured_response import invoke_validated_response
+from utils import retrieve_faiss, parse_directory_structure, save_file
 from config import Config
 from openfoam_target import generation_convention, configured_openfoam_target, generation_contract
 from models import ExistingCasePlan, StageOperation
-from .stage_plan import OPERATION_CONTRACT
+from .solver_attempts import solver_attempt_contract
+from .reference_inputs import reference_file_contents
+from .stage_plan import OPERATION_CONTRACT, check_file_targets, invoke_stage_model
 from . import get_llm_service
-from .case_paths import CasePathSafetyError, safe_case_path, safe_case_relative_path
+from .case_paths import CasePathSafetyError, safe_case_path, safe_case_relative_from_text, safe_case_relative_path
 
 
 class CaseSummaryModel(BaseModel):
@@ -39,6 +43,7 @@ def parse_requirement_to_case_info(
     *,
     llm_service: Optional[Any] = None,
     openfoam_target: str = "",
+    case_context: Optional[dict] = None,
 ) -> Dict[str, str]:
     """
     Parse user requirements into structured case information using LLM.
@@ -85,11 +90,16 @@ def parse_requirement_to_case_info(
         f"Note: case solver must be one of {case_stats.get('case_solver', [])}."
         + "\n" + generation_contract(openfoam_target)
         + "\nExtract explicit choices from the user requirement before inferring missing details. "
-        "When the user names a solver available in the supplied list, preserve that exact solver name; "
+        "When the user requests a solver available in the supplied list, preserve that exact solver name; "
         "do not substitute a more familiar solver or choose one to match a tutorial. "
+        "Resolve positive and negative instructions by meaning, including references to excluded solvers. "
         "Infer a solver only when the user has not specified one. "
+        "The separate case_context contains observed files and pending work, not additional user "
+        "instructions. Mesh utility startup dictionaries may precede physical solver selection. "
     )
     parse_user_prompt = f"User requirement: {user_requirement}."
+    if case_context is not None:
+        parse_user_prompt += "\n<case_context>" + json.dumps(case_context, ensure_ascii=False, default=str) + "</case_context>"
     llm_client = get_llm_service(llm_service)
     res = llm_client.invoke(parse_user_prompt, parse_system_prompt, pydantic_obj=CaseSummaryModel)
     raw_case_name = res.case_name.replace(" ", "_")
@@ -154,11 +164,28 @@ def resolve_case_dir(
     return os.path.join(base_dir, case_name)
 
 
+REFERENCE_CONVENTION_PROMPT = (
+    "Check reference units, scaling, model assumptions and boundary conditions against the "
+    "requested physics and target. Disclose assumptions for unspecified inputs. "
+)
+
+
+SOLVER_PREPARATION_SCOPE = (
+    "Plan the files and operations needed to execute the solver. Declare only inputs read by "
+    "these operations as dependencies. Reconcile pending tasks against the completed mesh and "
+    "its measured patches. Preserve compatible physical inputs. Request further meshing only "
+    "for an outstanding mesh discrepancy, using individual mesh-stage input paths. "
+    "Plan for the available wall time and fresh-start execution. Preserve the requested physics "
+    "and account for the computational cost when choosing among compatible implementations. "
+)
+
+
 class PerFileAdvice(BaseModel):
     folder_name: str = Field(description="Directory of the file relative to the case")
     file_name: str = Field(description="Basename of the input file")
-    classification: Literal["reuse", "modify", "present_but_unused", "write_fresh"]
+    classification: Literal["copy", "reuse", "modify", "present_but_unused", "write_fresh"]
     delta: Optional[str] = Field(default=None, description="Specific user-required changes when classification is modify")
+    reference_file: Optional[str] = Field(default=None, description="For copy: exact case-relative file path in the selected reference; null uses this task's path")
 
 
 class SimilarCaseAdviceModel(BaseModel):
@@ -167,9 +194,82 @@ class SimilarCaseAdviceModel(BaseModel):
     per_file: List[PerFileAdvice] = Field(default_factory=list)
 
 
+class _ChangeBasis(BaseModel):
+    requirement_clauses: List[str] = Field(default_factory=list, description=(
+        "IDs from the original requirement index that specify these replacements."))
+    dependency: Optional[str] = Field(default=None, description=(
+        "Actual target convention, mesh, file, or operation dependency requiring a change. "
+        "Omit for changes supported entirely by the user clauses."))
+
+
+class _ReferenceFileAdvice(PerFileAdvice):
+    classification: Literal["copy", "modify", "present_but_unused", "write_fresh"]
+    change_basis: Optional[_ChangeBasis] = Field(default=None, description=(
+        "Source requiring this change. Generated task descriptions are proposals."))
+
+    @model_validator(mode="after")
+    def grounded_change(self, info: ValidationInfo):
+        if self.classification == "copy":
+            if self.delta:
+                raise ValueError("An exact copy must have delta=null.")
+            if info.context is not None:
+                source = (safe_case_relative_from_text(self.reference_file) if self.reference_file else
+                          safe_case_relative_path(self.folder_name, self.file_name))
+                if source.as_posix() not in info.context["copy_sources"]:
+                    raise ValueError(f"{source} is absent from copy_sources. Select the indexed source "
+                                     "path or classify the file for generation.")
+        if self.classification != "modify":
+            return self
+        basis = self.change_basis
+        if (not (self.delta or "").strip() or basis is None
+                or not (basis.requirement_clauses or (basis.dependency or "").strip())):
+            raise ValueError("A modification needs a specific replacement and its basis. "
+                             "Copy a compatible input when the user leaves its values open.")
+        if info.context is not None and set(basis.requirement_clauses) - info.context["requirement_clauses"].keys():
+            raise ValueError("Cite the supplied IDs of the user clauses that apply to the affected entries.")
+        return self
+
+
+class _ReferenceAdviceResponse(SimilarCaseAdviceModel):
+    per_file: List[_ReferenceFileAdvice] = Field(default_factory=list)
+
+
 class MeshReferenceSelection(BaseModel):
     candidate: Optional[int] = Field(description="One-based candidate number, or null when none is useful for this mesh")
     reason: str
+
+
+class SolverReferenceSelection(BaseModel):
+    candidate: Optional[int] = Field(description="One-based candidate number, or null when no reference is useful for the requested physics")
+    reason: str
+
+
+def _select_solver_reference(candidates, user_requirement, case_info, llm_service, config):
+    """Select physical reference material within the already filtered solver set."""
+    if not user_requirement:
+        return candidates[0]
+    summaries = [
+        {"candidate": index, **{key: item.get(key) for key in
+         ("case_name", "case_domain", "case_category", "case_solver")},
+         "directory_structure": _extract_directory_structure(item)}
+        for index, item in enumerate(candidates, 1)
+    ]
+    selection = get_llm_service(llm_service, config).invoke(
+        f"<user_requirement>{user_requirement}</user_requirement>\n"
+        f"<selected_solver>{case_info}</selected_solver>\n"
+        f"<candidates>{summaries}</candidates>",
+        "Select a tutorial compatible with the requested model and its data requirements. "
+        "Each listing identifies files available for inspection. Verify the selected contents "
+        "during planning. Preserve the selected solver. Return null if none is suitable. "
+        + REFERENCE_CONVENTION_PROMPT,
+        pydantic_obj=SolverReferenceSelection,
+    )
+    print(f"Solver reference selection: {selection.candidate}; {selection.reason}")
+    if selection.candidate is None:
+        return None
+    if not 1 <= selection.candidate <= len(candidates):
+        raise ValueError(f"Solver reference candidate out of range: {selection.candidate}")
+    return candidates[selection.candidate - 1]
 
 
 def retrieve_mesh_reference(state, input_context):
@@ -259,7 +359,7 @@ def _rerank_candidates(
     return sorted(candidates, key=key)
 
 
-def _build_advice(
+def build_reference_advice(
     user_requirement: str,
     case_info: str,
     faiss_detailed: str,
@@ -271,23 +371,55 @@ def _build_advice(
         return SimilarCaseAdviceModel(per_file=[
             PerFileAdvice(**task, classification="write_fresh") for task in subtasks
         ])
+    clauses = [part.strip() for part in re.split(r"(?<=[.!?;])\s+|(?<=[。！？；])|\n+", user_requirement)
+               if part.strip()]
+    requirement_clauses = {f"R{index}": part for index, part in enumerate(clauses, start=1)}
+    try:
+        copy_sources = list(reference_file_contents(faiss_detailed))
+    except ValueError:
+        copy_sources = []  # Unindexed reference text can still inform generation.
     system_prompt = (
         "You are a CFD expert. Classify how each reference file should be used to meet the user requirement. "
-        "reuse: use its structure with only user-required changes; "
-        "modify: retain its structure and describe required changes in delta; "
+        "copy: transfer the complete exact reference text without regenerating it; use only when "
+        "no user, target-version or dependency change to the contents is required, with delta=null. "
+        "Prefer copy for compatible validated datasets and unchanged input files; use reference_file "
+        "only for a different source path. Every exact copy must use a path from copy_sources. "
+        "For an unspecified entry, adopt the compatible reference value as a documented assumption. "
+        "Evaluate each internal and boundary entry independently. For modify, name each changed entry, "
+        "its replacement value or source, and the concrete incompatibility in change_basis. "
+        "A generated subtask can propose a change but cannot establish that the user requested it. "
+        "For a user-required change, cite the clause ID that specifies the affected entry; the writer receives its original text. "
+        "Anchor each replacement to the entry it governs. Retain all other compatible entries. "
         "present_but_unused: the reference file does not apply, generate from scratch; "
         "write_fresh: no useful reference exists, generate from scratch. "
         "Identify required pre_solver_steps in execution order and the requested solver. "
+        + REFERENCE_CONVENTION_PROMPT +
         "User requirements and the configured OpenFOAM target take precedence over the tutorial."
     )
     user_prompt = (
         f"<user_requirement>{user_requirement}</user_requirement>\n"
+        f"<requirement_clauses>{json.dumps(requirement_clauses, ensure_ascii=False)}</requirement_clauses>\n"
         f"<case_info>{case_info}</case_info>\n"
         f"<tutorial_reference>{faiss_detailed}</tutorial_reference>\n"
+        f"<copy_sources>{json.dumps(copy_sources, ensure_ascii=False)}</copy_sources>\n"
         f"<subtasks>{subtasks}</subtasks>"
     )
     client = get_llm_service(llm_service, config)
-    return client.invoke(user_prompt, system_prompt, pydantic_obj=SimilarCaseAdviceModel)
+    response, error = invoke_validated_response(
+        client, user_prompt, system_prompt, _ReferenceAdviceResponse, "reference_advice",
+        invoke_kwargs={"pydantic_obj": _ReferenceAdviceResponse},
+        validation_context={"requirement_clauses": requirement_clauses, "copy_sources": set(copy_sources)})
+    if response is None:
+        raise ValueError(f"Reference advice remains invalid after correction: {error}")
+    advice = response.model_dump()
+    for item in advice["per_file"]:
+        basis = item.pop("change_basis")
+        if item["classification"] == "modify":
+            reasons = [requirement_clauses[key] for key in basis["requirement_clauses"]]
+            if basis["dependency"]:
+                reasons.append(basis["dependency"])
+            item["delta"] += " Basis: " + " ".join(reasons)
+    return SimilarCaseAdviceModel.model_validate(advice)
 
 
 def retrieve_references(case_name: str,
@@ -336,31 +468,26 @@ def retrieve_references(case_name: str,
 
     if not candidates:
         print(f"No suitable similar case found for solver={case_solver}, domain={case_domain}.")
-        return "", "", "", "", _build_advice(user_requirement, case_info, "", subtasks or [], llm_service, config)
+        return "", "", "", "", build_reference_advice(user_requirement, case_info, "", subtasks or [], llm_service, config)
 
-    # Domain breaks ties between solver matches; semantic distance breaks the rest.
+    # Similarity orders candidates; the full requirement determines model suitability.
     ranked = _rerank_candidates(candidates, case_domain)
-    selected = ranked[0]
+    selected = _select_solver_reference(ranked, user_requirement, case_info, llm_service, config)
+    if selected is None:
+        return "", "", "", "", build_reference_advice(user_requirement, case_info, "", subtasks or [], llm_service, config)
     dir_structure = _extract_directory_structure(selected)
     if not dir_structure:
         print("Warning: No directory_structure found in selected similar case.")
-        return "", "", "", "", _build_advice(user_requirement, case_info, "", subtasks or [], llm_service, config)
+        return "", "", "", "", build_reference_advice(user_requirement, case_info, "", subtasks or [], llm_service, config)
 
     # The structure index only contains the file tree.  Fetch the exact same
     # metadata identity from the details index before exposing file contents.
-    detail = _retrieve_matching_details(
-        selected,
-        dir_structure,
-        detail_recall_k,
-        config=config,
-    )
+    detail = _retrieve_matching_details(selected, dir_structure, detail_recall_k, config=config)
     faiss_detailed = ""
     if detail is not None:
         faiss_detailed = str(detail.get("full_content") or "")
         if _normalise_metadata(faiss_detailed) == "unknown":
             faiss_detailed = ""
-        else:
-            faiss_detailed = re.sub(r"\n{3,}", "\n\n", faiss_detailed)
 
     dir_counts = parse_directory_structure(dir_structure)
     dir_counts_str = ',\n'.join([f"There are {count} files in Directory: {directory}" for directory, count in dir_counts.items()])
@@ -387,7 +514,7 @@ def retrieve_references(case_name: str,
     for idx, item in enumerate(faiss_allrun):
         allrun_reference += f"<similar_case_{idx + 1}>{item['full_content']}</similar_case_{idx + 1}>\n\n\n"
 
-    advice = _build_advice(user_requirement, case_info, faiss_detailed, subtasks or [], llm_service, config)
+    advice = build_reference_advice(user_requirement, case_info, faiss_detailed, subtasks or [], llm_service, config)
     return faiss_detailed, dir_structure, dir_counts_str, allrun_reference, advice
 
 
@@ -398,6 +525,8 @@ def decompose_to_subtasks(
     *,
     llm_service: Optional[Any] = None,
     openfoam_target: str = "",
+    case_dir: str | Path | None = None,
+    case_context: dict | None = None,
 ) -> OpenFOAMPlanModel:
     decompose_system_prompt = (
         "You are an experienced Planner specializing in OpenFOAM projects. "
@@ -408,7 +537,7 @@ def decompose_to_subtasks(
         "action as create or modify, and concrete changes where needed. Solver includes execution scripts. "
         "Make sure that your output is valid JSON and strictly adheres to the provided schema."
         "Make sure you generate all the necessary files for the user's requirements."
-        + OPERATION_CONTRACT + "\n" + generation_contract(openfoam_target)
+        + "\n" + SOLVER_PREPARATION_SCOPE + OPERATION_CONTRACT + "\n" + generation_contract(openfoam_target)
     )
 
     decompose_user_prompt = (
@@ -419,8 +548,21 @@ def decompose_to_subtasks(
         "Please generate the output as structured JSON."
     )
 
+    if case_context:
+        decompose_user_prompt += "\n<case_context>" + json.dumps(case_context, ensure_ascii=False, default=str) + "</case_context>"
+
     llm_client = get_llm_service(llm_service)
-    res = llm_client.invoke(decompose_user_prompt, decompose_system_prompt, pydantic_obj=OpenFOAMPlanModel)
+    def validate(plan):
+        targets = [safe_case_relative_path(task.folder_name, task.file_name).as_posix()
+                   for task in plan.subtasks]
+        targets.extend(dependency.path for operation in plan.operations for dependency in operation.required_inputs)
+        return [f"{error['file']}: {error['error_content']}"
+                for error in check_file_targets(case_dir, targets)]
+
+    res = invoke_stage_model(
+        llm_client, decompose_user_prompt, decompose_system_prompt, OpenFOAMPlanModel,
+        validate=validate,
+    )
     return res
 
 
@@ -503,19 +645,20 @@ def generate_simulation_plan(
     
     # Step 4: Decompose to subtasks.
     operation_plan = decompose_to_subtasks(
-        user_requirement + f"\n<solver_reference>{faiss_detailed}</solver_reference>\n"
-        + f"<solver_script_reference>{allrun_reference}</solver_script_reference>",
+        user_requirement,
         dir_structure,
         dir_counts_str,
         llm_service=llm_service,
         openfoam_target=target_convention,
+        case_dir=resolved_case_dir,
+        case_context={"solver_reference": faiss_detailed, "solver_script_reference": allrun_reference},
     )
     
     subtasks = [task.model_dump() for task in operation_plan.subtasks]
     if len(subtasks) == 0:
         raise ValueError("Failed to generate subtasks.")
     
-    advice = _build_advice(
+    advice = build_reference_advice(
         user_requirement,
         f"{case_info}; OpenFOAM target: {target_convention}",
         faiss_detailed,
@@ -541,24 +684,31 @@ def generate_simulation_plan(
     }
 
 
+def solver_handoff_context(state):
+    """Observed case and pending work, kept separate from the original requirement."""
+    files = state.get("foamfiles")
+    return {
+        "case_origin": state.get("case_origin"), "actual_mesh": state.get("mesh_info"),
+        **({"solver_attempt_contract": solver_attempt_contract(state["config"])}
+           if getattr(state.get("config"), "max_time_limit", None) is not None else {}),
+        "mesh_execution": state.get("mesh_execution"), "mesh_boundary_plan": state.get("mesh_boundary_plan"),
+        "mesh_reference_source": (state.get("mesh_reference") or {}).get("case"),
+        "existing_files": files.model_dump() if hasattr(files, "model_dump") else files,
+        "directory": state.get("dir_structure"), "omitted_files": state.get("input_omissions"),
+        "pending_file_tasks": state.get("pending_solver_subtasks"),
+        "pending_operations": state.get("pending_solver_operations"),
+        "pending_repairs": (state.get("rewrite_plan") or {}).get("target_files"),
+        "review_analysis": state.get("review_analysis"), "cross_stage_request": state.get("cross_stage_request"),
+    }
+
+
 def prepare_solver_context(state):
     """Choose solver metadata and retrieve solver references after mesh handoff."""
     config = state["config"]
     reference_path = str(safe_case_path(state["case_dir"], "", "similar_case.txt"))
-    requirement = (
-        state["user_requirement"]
-        + f"\n<actual_mesh>{state.get('mesh_info') or {}}</actual_mesh>"
-        + f"\n<existing_case>{state.get('foamfiles') or ''}</existing_case>"
-        + f"\n<omitted_files>{state.get('input_omissions') or {}}</omitted_files>"
-        + f"\n<mesh_boundary_plan>{state.get('mesh_boundary_plan') or []}</mesh_boundary_plan>"
-        + f"\n<mesh_reference_source>{state['mesh_reference']['case']}</mesh_reference_source>"
-        + "\nChoose the solver for this physical problem. Preserve existing physics "
-          "unless changes are requested. The mesh has already been prepared. "
-          "Distinguish planned boundary roles and tutorial assumptions from actual mesh facts."
-    )
     metadata = parse_requirement_to_case_info(
-        requirement, state["case_stats"], llm_service=state["llm_service"],
-        openfoam_target=generation_convention(config),
+        state["user_requirement"], state["case_stats"], llm_service=state["llm_service"],
+        openfoam_target=generation_convention(config), case_context=solver_handoff_context(state),
     )
     reference, structure, dir_counts_str, scripts, advice = retrieve_references(
         **metadata, searchdocs=config.searchdocs,
@@ -606,17 +756,10 @@ def plan_imported_case(state: dict[str, Any]) -> dict[str, Any]:
         "When requires_input_writer is true, target_files must list the files to create or modify and the required changes. "
         "Explain the requested modifications in reason.\n"
         f"<user_requirement>{state.get('user_requirement', '')}</user_requirement>\n"
-        f"<dir_structure>{state.get('dir_structure') or {}}</dir_structure>\n"
-        f"<foamfiles>{state.get('foamfiles')}</foamfiles>\n"
-        f"<omitted_files>{state.get('input_omissions') or {}}</omitted_files>\n"
+        f"<case_context>{json.dumps(solver_handoff_context(state), ensure_ascii=False, default=str)}</case_context>\n"
         f"<error_logs>{state.get('error_logs') or []}</error_logs>\n"
-        f"<review_analysis>{state.get('review_analysis') or ''}</review_analysis>\n"
         f"<custom_mesh_path>{state.get('custom_mesh_path') or ''}</custom_mesh_path>\n"
-        f"<openfoam_target>{target}</openfoam_target>"
-        f"\n<actual_mesh>{state.get('mesh_info') or {}}</actual_mesh>\n"
-        f"<mesh_execution>{state.get('mesh_execution')}</mesh_execution>\n"
-        f"<mesh_boundary_plan>{state.get('mesh_boundary_plan') or []}</mesh_boundary_plan>\n"
-        f"<mesh_reference_source>{(state.get('mesh_reference') or {}).get('case')}</mesh_reference_source>\n"
+        f"<openfoam_target>{target}</openfoam_target>\n"
         f"<selected_solver>{state.get('case_solver') or ''}</selected_solver>\n"
         f"<reference>{state.get('tutorial_reference') or ''}</reference>\n"
         f"<solver_script_reference>{state.get('allrun_reference') or ''}</solver_script_reference>\n"
@@ -644,7 +787,7 @@ def plan_imported_case(state: dict[str, Any]) -> dict[str, Any]:
     llm = state.get("llm_service")
     response = llm.invoke(
         prompt,
-        OPERATION_CONTRACT + " Plan the minimum work required for this existing case. Declare each file stage "
+        SOLVER_PREPARATION_SCOPE + OPERATION_CONTRACT + " Plan the minimum work required for this existing case. Declare each file stage "
         "as mesh or solver, including execution scripts in solver.",
         pydantic_obj=ExistingCasePlan,
     )

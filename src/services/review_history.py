@@ -1,6 +1,7 @@
 """Durable case review context, with a bounded excerpt for model prompts."""
 
 import json
+from collections import deque
 from collections.abc import Collection
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,26 +26,40 @@ class ReviewHistory:
 
     def context(self, max_bytes: int = 64_000, *, events: Collection[str] | None = None,
                 stage: str | None = None) -> str:
-        """Keep the full journal on disk; supply only its recent tail to the LLM."""
+        """Read a bounded excerpt of the requested events in chronological order."""
         path = safe_case_path(self.directory, "", self.path.name)
         if not path.exists():
             return ""
         with path.open("rb") as handle:
-            handle.seek(0, 2)
-            start = max(0, handle.tell() - max_bytes)
-            handle.seek(start)
-            excerpt = handle.read().decode("utf-8", errors="replace")
-        if events is not None or stage is not None:
-            selected = []
-            for line in excerpt.splitlines():
+            if events is None and stage is None:
+                handle.seek(0, 2)
+                start = max(0, handle.tell() - max_bytes)
+                handle.seek(start)
+                excerpt = handle.read().decode("utf-8", errors="replace")
+                if start:
+                    return "[Earlier context omitted. The excerpt may begin within an event.]\n" + excerpt
+                return excerpt
+            selected = deque()
+            size, omitted = 0, False
+            for line in handle:
                 try:
                     entry = json.loads(line)
-                except json.JSONDecodeError:
-                    continue  # A bounded excerpt may begin within an event.
-                if ((events is None or entry.get("event") in events)
-                        and (stage is None or entry.get("stage") == stage)):
-                    selected.append(line)
-            excerpt = "\n".join(selected)
-        if start:
-            excerpt = "[Earlier context omitted; excerpt may begin within an event.]\n" + excerpt
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                if (events is not None and entry.get("event") not in events
+                        or stage is not None and entry.get("stage") != stage):
+                    continue
+                if len(line) > max_bytes:
+                    omitted = True
+                    continue
+                while size + len(line) > max_bytes:
+                    size -= len(selected.popleft())
+                    omitted = True
+                size += len(line)
+                selected.append(line)
+        excerpt = b"".join(selected).decode("utf-8").rstrip("\n")
+        if omitted:
+            excerpt = "[Some matching events omitted to fit the excerpt.]\n" + excerpt
         return excerpt

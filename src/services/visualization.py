@@ -1,8 +1,13 @@
 from logger import print
+from contextlib import contextmanager
 import os
 import json
+import runpy
+import select
+import shutil
 import sys
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from pydantic import BaseModel, Field
@@ -47,6 +52,46 @@ def ensure_foam_file(case_dir: str) -> str:
         os.utime(foam_path, None)
     
     return foam
+
+
+@contextmanager
+def _headless_display():
+    """Provide a private X display within one renderer process if needed."""
+    xvfb = shutil.which("Xvfb") if not os.environ.get("DISPLAY") else None
+    if not xvfb:
+        yield
+        return
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd) as ready, os.fdopen(write_fd, "w") as display:
+        # The server selects and reserves a free display before reporting it.
+        with subprocess.Popen(
+            [xvfb, "-displayfd", str(display.fileno()), "-screen", "0", "1024x768x24", "-nolisten", "tcp"],
+            pass_fds=(display.fileno(),),
+        ) as server:
+            display.close()
+            try:
+                if not select.select([ready], [], [], 10)[0]:
+                    raise RuntimeError("Timed out starting the private X display")
+                number = ready.readline().strip()
+                if not number.isdecimal():
+                    raise RuntimeError("Could not start the private X display")
+                os.environ["DISPLAY"] = f":{number}"
+                yield
+            finally:
+                os.environ.pop("DISPLAY", None)
+                server.terminate()
+                try:
+                    server.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+
+
+def _run_render_script(script_path, scratch_dir):
+    tempfile.tempdir = scratch_dir
+    os.environ["TMPDIR"] = scratch_dir
+    sys.path.insert(0, str(Path(script_path).parent))
+    with _headless_display():
+        runpy.run_path(script_path, run_name="__main__")
 
 
 def run_pyvista_script(
@@ -110,14 +155,17 @@ def run_pyvista_script(
             Path(path).unlink()
 
     try:
-        run_owned_process(
-            [sys.executable, '-c',
-             'import os, runpy, sys; sys.path.insert(0, os.path.dirname(sys.argv[1])); '
-             'runpy.run_path(sys.argv[1], run_name="__main__")', script_path],
-            cwd=case_dir,
-            check=True,
-            timeout=timeout_s,
-        )
+        # Parent ownership cleans partial field exports even after a hard timeout.
+        with tempfile.TemporaryDirectory(prefix=".render-", dir=Path(script_path).parent) as scratch:
+            run_owned_process(
+                [sys.executable, '-c',
+                 'import sys; sys.path.insert(0, sys.argv[1]); '
+                 'from services.visualization import _run_render_script; _run_render_script(sys.argv[2], sys.argv[3])',
+                 str(Path(__file__).resolve().parents[1]), script_path, scratch],
+                cwd=case_dir,
+                check=True,
+                timeout=timeout_s,
+            )
 
         for expected_png_abs in expected_paths:
             try:
@@ -210,8 +258,7 @@ def visualize_case(
         "field. Do not silently substitute another field when an explicitly requested field is missing: "
         "raise a descriptive error instead. Manifest fields and times must match the code. "
         "Write all declared PNGs inside the case directory; do not modify simulation inputs or results. "
-        "Use off-screen rendering and screenshot(), not an interactive show(); if DISPLAY is absent, "
-        "start Xvfb with pv.start_xvfb() before rendering. "
+        "Use off-screen rendering and screenshot(). The runner supplies a headless display where available. "
         "Return executable code without markdown. When feedback is present, repair the previous "
         "script and manifest while preserving all original requirements."
     )

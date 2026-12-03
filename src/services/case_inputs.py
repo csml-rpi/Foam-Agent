@@ -202,7 +202,7 @@ def canonical_input_protections(source_dir, protected_inputs=()) -> list[str]:
     return list(dict.fromkeys(protected))
 
 
-def _input_paths(case_dir: str, *, protected_inputs=()) -> tuple[Path, list[Path], dict[str, str]]:
+def _input_paths(case_dir: str, *, protected_inputs=(), include_hidden=False) -> tuple[Path, list[Path], dict[str, str]]:
     """Discover inputs once for both model context and complete content identity."""
     from .execution_logs import is_native_log
     if not case_dir or not str(case_dir).strip():
@@ -224,7 +224,7 @@ def _input_paths(case_dir: str, *, protected_inputs=()) -> tuple[Path, list[Path
             relative = path.relative_to(root)
             if is_case_artifact(relative, directory=True, protected_inputs=protected_inputs):
                 continue
-            if name.startswith(".") and not is_declared_input(relative, protected_inputs):
+            if not include_hidden and name.startswith(".") and not is_declared_input(relative, protected_inputs):
                 omitted[path.relative_to(root).as_posix()] = "Hidden input not inspected"
             elif path.is_symlink():
                 omitted[path.relative_to(root).as_posix()] = "Symbolic link not inspected"
@@ -232,7 +232,7 @@ def _input_paths(case_dir: str, *, protected_inputs=()) -> tuple[Path, list[Path
                 kept.append(name)
         names[:] = kept
         for name in files:
-            if name.startswith(".") and not is_declared_input((parent / name).relative_to(root), protected_inputs):
+            if not include_hidden and name.startswith(".") and not is_declared_input((parent / name).relative_to(root), protected_inputs):
                 if parent != root or name not in _METADATA_NAMES:
                     omitted[(parent / name).relative_to(root).as_posix()] = "Hidden input not inspected"
                 continue
@@ -245,29 +245,34 @@ def _input_paths(case_dir: str, *, protected_inputs=()) -> tuple[Path, list[Path
     return root, paths, omitted
 
 
-def case_input_fingerprint(case_dir: str, *, protected_inputs=()) -> str | None:
-    """Hash complete input payloads, excluding run artifacts and gzip metadata.
-
-    Unknown or linked inputs cannot prove equality; leave those trials uncached.
-    """
-    if not case_dir:
-        return None
-    try:
-        root, paths, omitted = _input_paths(case_dir, protected_inputs=protected_inputs)
-        if omitted:
-            return None
-        digests = {}
-        for path in paths:
-            if path.is_symlink() or not path.is_file():
-                return None
-            digest = hashlib.sha256()
+def case_input_digests(case_dir: str, *, protected_inputs=()):
+    """Return full payload digests and paths that could not be compared."""
+    root, paths, omitted = _input_paths(case_dir, protected_inputs=protected_inputs, include_hidden=True)
+    digests = {}
+    for path in paths:
+        name = path.relative_to(root).as_posix()
+        if path.is_symlink() or not path.is_file():
+            omitted[name] = "Input is linked or non-regular"
+            continue
+        digest = hashlib.sha256()
+        try:
             opener = gzip.open if path.suffix == '.gz' else open
             with opener(path, "rb") as handle:
                 for chunk in iter(lambda: handle.read(1024 * 1024), b""):
                     digest.update(chunk)
-            digests[path.relative_to(root).as_posix()] = digest.hexdigest()
-        return hashlib.sha256(json.dumps(digests, sort_keys=True).encode()).hexdigest()
-    except (OSError, ValueError, EOFError, zlib.error):
+        except (OSError, EOFError, zlib.error) as error:
+            omitted[name] = str(error)
+            continue
+        digests[name] = digest.hexdigest()
+    return digests, omitted
+
+
+def case_input_fingerprint(case_dir: str, *, protected_inputs=()) -> str | None:
+    """Identify a complete input tree, excluding run artifacts and gzip metadata."""
+    try:
+        digests, omitted = case_input_digests(case_dir, protected_inputs=protected_inputs)
+        return None if omitted else hashlib.sha256(json.dumps(digests, sort_keys=True).encode()).hexdigest()
+    except (OSError, ValueError):
         return None
 
 

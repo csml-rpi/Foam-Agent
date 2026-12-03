@@ -51,14 +51,25 @@ def _run_mesh_command(execution, runner, argv, **kwargs):
     return result
 
 
-def _convert_mesh(case_dir, timeout, openfoam_target, utility_runner, execution):
+def check_native_mesh(case_dir, timeout, openfoam_target, utility_runner, execution, *, region="", inspection_case=None):
+    runner = utility_runner or run_openfoam_utility
+    argv = ['checkMesh', '-constant', *(['-region', region] if region else [])]
+    if inspection_case is not None:
+        argv.extend(['-case', str(inspection_case)])
+    checked = _run_mesh_command(execution, runner, argv, working_dir=case_dir,
+                                timeout=timeout, openfoam_target=openfoam_target)
+    if _FAILED_MESH_CHECKS_RE.search((checked.stdout or '') + '\n' + (checked.stderr or '')):
+        raise RuntimeError('checkMesh reported failed mesh checks.\n' + (checked.stdout or '') + (checked.stderr or ''))
+    if not re.search(r'^\s*Mesh OK\.\s*$', checked.stdout or '', re.MULTILINE):
+        raise RuntimeError('checkMesh did not report completion.\n' + (checked.stdout or '') + (checked.stderr or ''))
+
+
+def _convert_mesh(case_dir, timeout, openfoam_target, utility_runner, execution, check_mesh):
     runner = utility_runner or run_openfoam_utility
     _run_mesh_command(execution, runner, ['gmshToFoam', 'geometry.msh'],
                       working_dir=case_dir, timeout=timeout, openfoam_target=openfoam_target)
-    checked = _run_mesh_command(execution, runner, ['checkMesh'], working_dir=case_dir,
-                                timeout=timeout, openfoam_target=openfoam_target)
-    if _FAILED_MESH_CHECKS_RE.search(checked.stdout or ''):
-        raise RuntimeError('checkMesh reported failed mesh checks.\n' + checked.stdout)
+    if check_mesh and (Path(case_dir) / 'constant/polyMesh').is_dir():
+        check_native_mesh(case_dir, timeout, openfoam_target, utility_runner, execution)
 
 
 def prepare_custom_mesh(custom_mesh_path, case_dir, *, retry=False, source_written=False,
@@ -84,7 +95,7 @@ def prepare_custom_mesh(custom_mesh_path, case_dir, *, retry=False, source_writt
 
 def copy_custom_mesh(custom_mesh_path: str, case_dir: str, *, timeout: int,
                      openfoam_target: str = '', utility_runner=None, retry: bool = False,
-                     source_written: bool = False, protected_inputs=()) -> Dict[str, Any]:
+                     source_written: bool = False, protected_inputs=(), check_mesh: bool = True) -> Dict[str, Any]:
     """Stage the selected .msh, convert and check it once; preserve repaired working copies."""
     execution = []
     if not custom_mesh_path:
@@ -103,7 +114,7 @@ def copy_custom_mesh(custom_mesh_path: str, case_dir: str, *, timeout: int,
             return result
         (Path(case_dir)/'constant').mkdir(exist_ok=True)
         (Path(case_dir)/'system').mkdir(exist_ok=True)
-        _convert_mesh(case_dir, timeout, openfoam_target, utility_runner, execution)
+        _convert_mesh(case_dir, timeout, openfoam_target, utility_runner, execution, check_mesh)
     except HpcWorkflowStop:
         raise
     except ValueError as error:
@@ -118,8 +129,8 @@ def copy_custom_mesh(custom_mesh_path: str, case_dir: str, *, timeout: int,
         return _mesh_failure('polyMesh directory not created', execution)
     ensure_foam_file(case_dir)
     return dict(mesh_info=dict(mesh_file_path=str(mesh_in_case_dir), mesh_file_type='gmsh',
-                              mesh_description='Selected mesh converted and checked',
-                              requires_blockmesh_removal=True, check_mesh_passed=True),
+                              mesh_description='Selected mesh converted',
+                              requires_blockmesh_removal=True, check_mesh_passed=True if check_mesh else None),
                 mesh_commands=[], custom_mesh_used=True, error_logs=[], native_execution=execution)
 
 
@@ -176,7 +187,8 @@ def prepare_gmsh_script(user_requirement, case_dir, *, script_prepared, llm_serv
 
 def handle_gmsh_mesh(user_requirement: str, case_dir: str, *, timeout: int, script_prepared: bool,
                      llm_service: Optional[Any] = None, openfoam_target: str = '', utility_runner=None,
-                     repair_feedback: str = '', python_runner=None, protected_inputs=()) -> Dict[str, Any]:
+                     repair_feedback: str = '', python_runner=None, protected_inputs=(),
+                     check_mesh: bool = True) -> Dict[str, Any]:
     """Generate or execute the explicitly written script, then convert/check once."""
     case_dir = os.path.abspath(case_dir)
     python_file = Path(case_dir)/'generate_mesh.py'
@@ -201,7 +213,7 @@ def handle_gmsh_mesh(user_requirement: str, case_dir: str, *, timeout: int, scri
             return _mesh_failure('Gmsh script completed without creating geometry.msh.', execution)
         (Path(case_dir)/'constant').mkdir(exist_ok=True)
         (Path(case_dir)/'system').mkdir(exist_ok=True)
-        _convert_mesh(case_dir, timeout, openfoam_target, utility_runner, execution)
+        _convert_mesh(case_dir, timeout, openfoam_target, utility_runner, execution, check_mesh)
     except HpcWorkflowStop:
         raise
     except subprocess.CalledProcessError as error:
@@ -214,8 +226,8 @@ def handle_gmsh_mesh(user_requirement: str, case_dir: str, *, timeout: int, scri
         return _mesh_failure('polyMesh directory not created', execution)
     ensure_foam_file(case_dir)
     return dict(mesh_info=dict(mesh_file_path=str(msh_file), mesh_file_type='gmsh',
-                              mesh_description='Gmsh program executed, converted and checked',
-                              requires_blockmesh_removal=True, check_mesh_passed=True),
+                              mesh_description='Gmsh program executed and converted',
+                              requires_blockmesh_removal=True, check_mesh_passed=True if check_mesh else None),
                 mesh_commands=[], mesh_file_destination=str(msh_file), custom_mesh_used=True,
                 error_logs=[], native_execution=execution)
 

@@ -5,13 +5,8 @@ import json
 import subprocess
 import os
 import signal
-from typing import Optional, Any, Type, TypedDict, List, Dict
-from pydantic import BaseModel, Field
-from langchain.chat_models import init_chat_model
-from langchain_community.vectorstores import FAISS
-from langchain_openai.embeddings import OpenAIEmbeddings
-import tiktoken
-from langchain_anthropic import ChatAnthropic
+from typing import Optional, Any, Type, TypedDict, List, Dict, Callable
+from pydantic import BaseModel, Field, ValidationError
 from pathlib import Path
 import requests
 import time
@@ -27,11 +22,6 @@ except ImportError:
     _AWS_CLIENT_ERRORS = ()
 else:
     _AWS_CLIENT_ERRORS = (ClientError,)
-
-try:
-    from langchain_huggingface import HuggingFaceEmbeddings
-except ImportError:
-    HuggingFaceEmbeddings = None
 
 
 FAISSCacheKey = tuple[str, str, str, str]
@@ -58,12 +48,15 @@ def get_embedding_model(config: Optional[Config] = None):
     model = cfg.embedding_model
 
     if provider == "openai":
+        from langchain_openai.embeddings import OpenAIEmbeddings
         return OpenAIEmbeddings(model=model)
     if provider == "huggingface":
-        if HuggingFaceEmbeddings is None:
+        try:
+            from langchain_huggingface import HuggingFaceEmbeddings
+        except ImportError as exc:
             raise ImportError(
                 "langchain-huggingface is not installed. Please install it to use HuggingFace embeddings."
-            )
+            ) from exc
         model_path = getattr(cfg, "embedding_model_path", "")
         kwargs = {"model_kwargs": {"local_files_only": True}} if model_path else {}
         return HuggingFaceEmbeddings(model_name=model_path or model, **kwargs)
@@ -86,6 +79,8 @@ def load_faiss_dbs(config: Optional[Config] = None):
     db_path = base_dir / model_dir_name
 
     print(f"Loading FAISS indices from: {db_path} with model: {cfg.embedding_model}")
+
+    from langchain_community.vectorstores import FAISS
 
     dbs = {}
     indices = [
@@ -134,6 +129,15 @@ class FoamfilePydantic(BaseModel):
 class FoamPydantic(BaseModel):
     list_foamfile: List[FoamfilePydantic] = Field(description="List of OpenFOAM configuration files")
 
+def _validate_response_json(schema, raw):
+    try:
+        return schema.model_validate_json(raw)
+    except ValidationError as error:
+        # The caller can correct a nested measurement while preserving the full decision.
+        error.response_text = raw
+        raise
+
+
 class _CodexResponsesWrapper:
     """Wrapper for an OpenAI Responses-compatible endpoint.
 
@@ -165,6 +169,7 @@ class _CodexResponsesWrapper:
         account_id: Optional[str] = None,
         instructions: Optional[str] = None,
         stream: bool = False,
+        credentials: Callable[[], tuple[str, Optional[str]]] | None = None,
     ):
         self._token = token
         self._model = model
@@ -173,6 +178,9 @@ class _CodexResponsesWrapper:
         self._account_id = account_id
         self._instructions = instructions
         self._stream = stream
+        self._credentials = credentials
+        import tiktoken
+
         # Token counting (best-effort). Exact tokenization may differ by model.
         # We default to a modern tokenizer; adjust if you need model-specific counting.
         try:
@@ -207,7 +215,7 @@ class _CodexResponsesWrapper:
                 raw = getattr(resp, "content", "")
                 if not raw.strip():
                     raise ValueError("Empty response; expected JSON")
-                return pydantic_obj.model_validate_json(raw)
+                return _validate_response_json(pydantic_obj, raw)
 
         return _StructuredWrapper()
 
@@ -217,8 +225,18 @@ class _CodexResponsesWrapper:
         for m in messages:
             role = m.get("role")
             content = m.get("content", "")
-            # Responses API supports rich content; we use simple input_text.
-            out.append({"role": role, "content": [{"type": "input_text", "text": content}]})
+            if isinstance(content, str):
+                blocks = [{"type": "input_text", "text": content}]
+            else:
+                blocks = []
+                for block in content:
+                    if block["type"] == "text":
+                        blocks.append({"type": "input_text", "text": block["text"]})
+                    elif block["type"] == "image_url":
+                        blocks.append({"type": "input_image", "image_url": block["image_url"]["url"]})
+                    else:
+                        raise ValueError(f"Unsupported message block: {block['type']}")
+            out.append({"role": role, "content": blocks})
         return out
 
     @staticmethod
@@ -227,7 +245,8 @@ class _CodexResponsesWrapper:
         if not isinstance(resp_json, dict):
             return ""
         if resp_json.get("error") or resp_json.get("status") in {"failed", "incomplete"}:
-            raise RuntimeError(f"Responses failed: {resp_json.get('error') or resp_json.get('incomplete_details') or resp_json.get('status')}")
+            detail = resp_json.get('error') or resp_json.get('incomplete_details') or resp_json.get('status')
+            raise RuntimeError(f"Responses failed: {detail}")
         messages = [item for item in resp_json.get("output", [])
                     if isinstance(item, dict) and item.get("type") in {None, "message"}]
         phased = any(item.get("phase") for item in messages)
@@ -287,10 +306,19 @@ class _CodexResponsesWrapper:
                 break
             yield data
 
+    def _request_token(self):
+        """Read the current cache because the solver may run past token expiry."""
+        if self._credentials is None:
+            return self._token
+        token, account = self._credentials()
+        if account != self._account_id:
+            raise ValueError("The Codex account in the credential cache changed during this workflow.")
+        return token
+
     def invoke(self, messages, *, response_format: Optional[dict] = None):
         url = f"{self._base_url}/responses"
         headers = {
-            "Authorization": f"Bearer {self._token}",
+            "Authorization": f"Bearer {self._request_token()}",
             "Content-Type": "application/json",
             "Accept": "application/json" if not self._stream else "text/event-stream",
             "User-Agent": "Foam-Agent",
@@ -554,12 +582,14 @@ class LLMService:
                 max_tokens=8192
             )
         elif self.model_provider.lower() == "anthropic":
+            from langchain_anthropic import ChatAnthropic
             self.llm = ChatAnthropic(
                 model=self.model_version,
                 temperature=self.temperature
             )
         elif self.model_provider.lower() == "openai":
             # Usage-based API access (requires OPENAI_API_KEY or equivalent OpenAI SDK config)
+            from langchain.chat_models import init_chat_model
             self.llm = init_chat_model(
                 self.model_version,
                 model_provider=self.model_provider,
@@ -586,6 +616,7 @@ class LLMService:
                 base_url="https://chatgpt.com/backend-api/codex",
                 instructions=instructions,
                 stream=True,
+                credentials=self._load_codex_oauth,
             )
         elif self.model_provider.lower() == "ollama":
             from langchain_ollama import ChatOllama
@@ -692,10 +723,8 @@ class LLMService:
     def _is_retryable_transport_error(error: Exception) -> bool:
         """Recognise short-lived network failures from an LLM provider.
 
-        Only connection, timeout, TLS and proxy transport errors are retried.
-        HTTP response errors (for example authentication or invalid-request
-        errors) are deliberately left to the caller because retrying them
-        cannot make a malformed request valid.
+        Retry connection, TLS, timeout and interrupted-stream errors. HTTP and
+        provider response errors remain the caller's responsibility.
         """
         return isinstance(
             error,
@@ -703,6 +732,7 @@ class LLMService:
                 requests.exceptions.ConnectionError,
                 requests.exceptions.Timeout,
                 requests.exceptions.SSLError,
+                requests.exceptions.ChunkedEncodingError,
             ),
         )
 
@@ -771,7 +801,7 @@ class LLMService:
               user_prompt: str, 
               system_prompt: Optional[str] = None, 
               pydantic_obj: Optional[Type[BaseModel]] = None,
-              max_retries: int = 10) -> Any:
+              max_retries: int = 10, *, image_paths=()) -> Any:
         """
         Invoke the LLM with the given prompts and return the response.
         
@@ -795,6 +825,23 @@ class LLMService:
         prompt_tokens = 0
         for message in messages:
             prompt_tokens += self.llm.get_num_tokens(message["content"])
+
+        if image_paths:
+            import base64
+            from PIL import Image
+
+            blocks = [{"type": "text", "text": user_prompt}]
+            for image_path in image_paths:
+                path = Path(image_path)
+                with Image.open(path) as picture:
+                    mime = Image.MIME.get(picture.format)
+                    picture.verify()
+                if mime not in {"image/png", "image/jpeg", "image/webp"}:
+                    raise ValueError(f"Unsupported review image: {path}")
+                encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+                blocks.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}})
+            messages[-1]["content"] = blocks
+        # Token statistics estimate text only; image token costs are model-dependent.
         
         retry_count = 0
         transport_retry_count = 0
@@ -820,7 +867,7 @@ class LLMService:
                         if t.startswith("```"):
                             t = re.sub(r"^```[a-zA-Z0-9_-]*\n?", "", t)
                             t = re.sub(r"\n?```\s*$", "", t).strip()
-                        response = pydantic_obj.model_validate_json(t)
+                        response = _validate_response_json(pydantic_obj, t)
                     else:
                         structured_messages = list(messages)
                         if method == "json_mode":
@@ -996,6 +1043,13 @@ class GraphState(TypedDict):
     # Routing decision cache
     requires_hpc: Optional[bool]
     requires_visualization: Optional[bool]
+    visual_review_report: Optional[dict]
+    visual_review_history: List[dict]
+    visual_review_reruns: int
+    workflow_id: str
+    delivered_case_dir: Optional[str]
+    visual_review_checkpoint: Optional[dict]
+    visual_review_study: Optional[dict]
     # HPC-related fields
     job_id: Optional[str]
     cluster_info: Optional[dict]
@@ -1014,6 +1068,7 @@ class GraphState(TypedDict):
     requires_input_writer: bool
     workflow_status: str
     visualization_error: Optional[str]
+    pyvista_visualization: Optional[dict]
     workflow_message: Optional[str]
     target_mismatch: bool
 
@@ -1440,6 +1495,7 @@ def run_openfoam_utility(
     working_dir: str,
     timeout: int,
     openfoam_target: str = "",
+    inherit_process_group: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """Execute one OpenFOAM utility with the requested native runtime.
 
@@ -1456,8 +1512,15 @@ def run_openfoam_utility(
         "text": True,
         "timeout": timeout,
     }
+    # A reader/render worker already has an owned process group. Keep native
+    # helpers in it so the outer deadline also terminates its descendants.
+    if inherit_process_group:
+        run_kwargs["capture_output"] = True
+        runner = subprocess.run
+    else:
+        runner = run_owned_process
     if openfoam_target not in {"foundation-v10", "esi-v2006"}:
-        return run_owned_process(command, **run_kwargs)
+        return runner(command, **run_kwargs)
 
     openfoam_dir = os.getenv("WM_PROJECT_DIR")
     if not openfoam_dir:
@@ -1480,7 +1543,7 @@ def run_openfoam_utility(
         'esac; '
         'exec "${foamagent_command[@]}"'
     )
-    return run_owned_process(
+    return runner(
         [
             "bash",
             "-c",
