@@ -135,7 +135,7 @@ The repository also includes the `/foam` Claude Code skill. See the [MCP guide](
 ## Reported Benchmark Results
 
 We evaluated Foam-Agent [`e7dd886`](https://github.com/csml-rpi/Foam-Agent/commit/e7dd886561f41bae0414e8bf91559f4fc3b96162) on the full [FoamBench](https://arxiv.org/abs/2509.20374) suite from [CFDLLMBench V2](https://github.com/NREL-Theseus/cfdllmbench/tree/40807ed0c3539561f4f06e513329998b85b5bade/FoamBench/Dataset).
-The run used `gpt-6-luna` via a Codex subscription (`openai-codex`) and OpenFOAM Foundation v10.
+The run used `gpt-6-luna` and OpenFOAM Foundation v10.
 Five cases ran in parallel in careful mode, with sequential input generation and Visual Review enabled.
 The limits were 15 runtime repair rounds, five visual reruns, one hour per solver attempt, and four hours per case.
 
