@@ -18,6 +18,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "src")]
 from config import Config
 from main import initialize_state
 from services import mesh, meshing
+from utils import get_embedding_model
 
 
 @pytest.fixture(autouse=True)
@@ -1013,3 +1014,100 @@ def test_mesh_planner_receives_installed_dictionary_contents_as_reference_data(t
     assert result['mesh_reference']['native_dictionary_references']['files'][0]['content'] == text
     assert 'native_dictionary_references' not in reference
     assert state['user_requirement'] == original
+
+
+def test_budget_env_overrides_apply_before_recursion_limit(monkeypatch):
+    monkeypatch.setenv("FOAMAGENT_MAX_LOOP", "4")
+    monkeypatch.setenv("FOAMAGENT_MAX_TIME_LIMIT", "900")
+    monkeypatch.setenv("FOAMAGENT_MAX_STATIC_REVIEW_RETRIES", "0")
+    cfg = Config()
+    assert (cfg.max_loop, cfg.max_time_limit, cfg.max_static_review_retries) == (4, 900, 0)
+    # recursion_limit is derived from max_loop, so it must see the override
+    assert cfg.recursion_limit == 6 * 4 + 8
+
+
+@pytest.mark.parametrize("key,value", [
+    ("FOAMAGENT_MAX_LOOP", "0"),
+    ("FOAMAGENT_MAX_LOOP", "ten"),
+    ("FOAMAGENT_MAX_TIME_LIMIT", "-5"),
+    ("FOAMAGENT_MAX_STATIC_REVIEW_RETRIES", "-1"),
+])
+def test_budget_env_overrides_reject_bad_values(monkeypatch, key, value):
+    monkeypatch.setenv(key, value)
+    with pytest.raises(ValueError, match=key):
+        Config()
+
+
+def test_budget_env_overrides_absent_keep_defaults(monkeypatch):
+    for key in ("FOAMAGENT_MAX_LOOP", "FOAMAGENT_MAX_TIME_LIMIT", "FOAMAGENT_MAX_STATIC_REVIEW_RETRIES"):
+        monkeypatch.delenv(key, raising=False)
+    cfg = Config()
+    assert (cfg.max_loop, cfg.max_time_limit, cfg.max_static_review_retries) == (25, 3600, 10)
+
+
+def test_embedding_max_seq_length_env(monkeypatch):
+    monkeypatch.delenv("FOAMAGENT_EMBEDDING_MAX_SEQ_LENGTH", raising=False)
+    assert Config().embedding_max_seq_length is None          # default: model's own limit
+    monkeypatch.setenv("FOAMAGENT_EMBEDDING_MAX_SEQ_LENGTH", "1024")
+    assert Config().embedding_max_seq_length == 1024
+    for bad in ("0", "long"):
+        monkeypatch.setenv("FOAMAGENT_EMBEDDING_MAX_SEQ_LENGTH", bad)
+        with pytest.raises(ValueError, match="FOAMAGENT_EMBEDDING_MAX_SEQ_LENGTH"):
+            Config()
+
+
+@pytest.mark.parametrize("cap,expected", [(None, 32768), (512, 512)])
+def test_embedding_max_seq_length_reaches_the_model(monkeypatch, cap, expected):
+    class _SentenceTransformer:
+        max_seq_length = 32768
+
+    class _Embeddings:
+        def __init__(self, model_name, **kwargs):
+            self._client = _SentenceTransformer()
+
+    monkeypatch.setattr("langchain_huggingface.HuggingFaceEmbeddings", _Embeddings)
+    cfg = Config(embedding_provider="huggingface", embedding_max_seq_length=cap)
+    assert get_embedding_model(cfg)._client.max_seq_length == expected
+
+
+# Excerpt of a real checkMesh -allGeometry run on a snappyHexMesh level-3
+# refinement (462,856 cells; every solver-relevant check passed).
+_CHECKMESH_HEAD = (
+    "Exec   : checkMesh -allGeometry -allTopology\n"
+    "Checking geometry...\n"
+    "    Max non-orthogonality = 25.2 average: 4.1\n"
+    "    Cell determinant check OK.\n"
+)
+_CONCAVE = (" ***Concave cells (using face planes) found, number of cells: 7652\n"
+            "  <<Writing 7652 concave cells to set concaveCells\n")
+_PYRAMIDS = (" ***Error in face pyramids: 12 faces are incorrectly oriented.\n"
+             "  <<Writing 12 faces with incorrect orientation to set wrongOrientedFaces\n")
+
+
+def _scan(tmp_path, body, failed):
+    from services.execution_logs import scan_execution_log
+    log = tmp_path / "log.checkMesh"
+    log.write_text(_CHECKMESH_HEAD + body + f"\nFailed {failed} mesh checks.\n\nEnd\n\n")
+    return scan_execution_log(log)["errors"]
+
+
+def test_concave_face_plane_check_alone_is_not_an_error(tmp_path):
+    # A refined mesh that trips only this -allGeometry false positive used to
+    # be sent to mesh review, whose only option was to stop the workflow.
+    assert _scan(tmp_path, _CONCAVE, 1) == []
+
+
+@pytest.mark.parametrize("other_failure", [
+    _PYRAMIDS,
+    "  **Error in coupled point location: 1 faces have their 0th or consecutive vertex "
+    "not opposite their coupled equivalent. Average mismatch 0.\n",
+    "    Faces with invalid vertex labels found,  number of faces: 1\n",
+])
+def test_concave_check_does_not_mask_a_real_failure(tmp_path, other_failure):
+    errors = _scan(tmp_path, other_failure + _CONCAVE, 2)
+    assert errors and "Failed 2 mesh checks" in errors[0]
+
+
+def test_real_mesh_check_failure_is_still_an_error(tmp_path):
+    errors = _scan(tmp_path, _PYRAMIDS, 1)
+    assert errors and "Failed 1 mesh checks" in errors[0]

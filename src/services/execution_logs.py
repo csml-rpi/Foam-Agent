@@ -18,6 +18,10 @@ from logger import active_log_paths
 _STREAMS = {"Allrun.out", "Allrun.err", "Allmesh.out", "Allmesh.err"}
 _ERROR = re.compile(r"FOAM FATAL(?: IO)? ERROR|\bERROR\s*:|Floating point exception\s*\(core dumped\)|Segmentation fault|already run.*(?:remove|re-run)|Failed\s+[1-9]\d*\s+mesh checks", re.I)
 _EXEC = re.compile(r"^Exec\s*:\s*(\S+)")
+# Coplanar sub-faces at a refinement boundary can trigger this geometry check.
+_CONCAVE_CELLS = re.compile(
+    r"\*\*\*\s*Concave cells \(using face planes\) found, number of cells:\s*[1-9]\d*"
+)
 
 
 def declared_startup_inputs(operations):
@@ -206,6 +210,9 @@ def scan_execution_log(path, *, solver=None, job_info_dir=None):
     solver_header, host = False, None
     pending = ""
     at_start = True
+    in_check_mesh = False
+    mesh_diagnostics = 0
+    saw_concave_cells = False
     with path.open(encoding="utf-8", errors="replace") as stream:
         for line in iter(lambda: stream.readline(8192), ""):
             tail.append(line)
@@ -214,6 +221,7 @@ def scan_execution_log(path, *, solver=None, job_info_dir=None):
                 tail_size -= len(tail.popleft())
             header = _EXEC.match(line) if at_start else None
             if header:
+                in_check_mesh = Path(header[1]).name == "checkMesh"
                 depth += 1
                 solver_header, host = bool(solver and Path(header[1]).name == solver), None
                 if solver_depth is None and solver and Path(header[1]).name == solver:
@@ -239,7 +247,25 @@ def scan_execution_log(path, *, solver=None, job_info_dir=None):
                     runs[:] = [all(runs)]
                     solver_depth = None
                 depth -= 1
-            if _ERROR.search(line) and not pending and len(errors) < 8:
+            benign_summary = False
+            if header or (in_check_mesh and at_start and line.startswith("Time = ")):
+                mesh_diagnostics = 0
+                saw_concave_cells = False
+            if in_check_mesh and at_start:
+                message = line.strip()
+                if message.startswith("**"):
+                    mesh_diagnostics += 1
+                    saw_concave_cells |= bool(_CONCAVE_CELLS.fullmatch(message))
+                elif message.startswith("Failed ") or message == "Mesh OK.":
+                    # Some native failures have no starred diagnostic. The native
+                    # total must independently confirm this was the only failure.
+                    benign_summary = (message == "Failed 1 mesh checks."
+                                      and mesh_diagnostics == 1 and saw_concave_cells)
+                    mesh_diagnostics = 0
+                    saw_concave_cells = False
+                elif message == "End":
+                    in_check_mesh = False
+            if _ERROR.search(line) and not benign_summary and not pending and len(errors) < 8:
                 pending = line[:4096]
             elif pending:
                 pending += line[:4096 - len(pending)]
