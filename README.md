@@ -134,24 +134,19 @@ The repository also includes the `/foam` Claude Code skill. See the [MCP guide](
 
 ## Reported Benchmark Results
 
-Latest [FoamBench](https://arxiv.org/abs/2509.20374) evaluation on **2026-11-12**,
-using Foam-Agent commit [`8b34029`](https://github.com/csml-rpi/Foam-Agent/commit/8b340299810a7b1a1a1455e30ee0bd1ba4a5a85a)
-and CFDLLMBench dataset revision [`40807ed`](https://github.com/NREL-Theseus/cfdllmbench/tree/40807ed0c3539561f4f06e513329998b85b5bade/FoamBench/Dataset).
-The run used **`gpt-6-luna`** through a Codex subscription (`openai-codex`),
-Foundation OpenFOAM v10, a 15-loop runtime repair limit, and 5 parallel cases.
+We evaluated Foam-Agent [`e7dd886`](https://github.com/csml-rpi/Foam-Agent/commit/e7dd886561f41bae0414e8bf91559f4fc3b96162) on the full [FoamBench](https://arxiv.org/abs/2509.20374) suite from [CFDLLMBench V2](https://github.com/NREL-Theseus/cfdllmbench/tree/40807ed0c3539561f4f06e513329998b85b5bade/FoamBench/Dataset).
+The run used `gpt-6-luna` via a Codex subscription (`openai-codex`) and OpenFOAM Foundation v10.
+Five cases ran in parallel in careful mode, with sequential input generation and Visual Review enabled.
+The limits were 15 runtime repair rounds, five visual reruns, one hour per solver attempt, and four hours per case.
 
-| Split | Cases | Execution success | NMSE score | Physical success |
-|---|---:|---:|---:|---:|
-| Basic | 110 | 93.64% | 78.64% | 72.73% |
-| Advanced | 16 | 75.00% | 68.75% | 68.75% |
+| Scope | Execution success rate | Mean FoamBench NMSE grade | Physical success rate |
+|---|---:|---:|---:|
+| Basic (110 cases) | 98.18% | 86.82% | 80.91% |
+| Advanced (16 cases) | 68.75% | 62.50% | 56.25% |
+| Overall (126 cases) | 94.44% | 83.73% | 77.78% |
 
-The NMSE score is the mean FoamBench grade: 1 for `NMSE < 0.1`,
-0.5 for `0.1 <= NMSE < 0.3`, and 0 otherwise. Physical success requires successful
-execution and `NMSE < 0.1`. All cases, including failures, remain in their split's
-denominator. Reference simulations completed successfully for 100% of cases.
-
-Separate strict checks of geometry, output time, and required fields yielded
-physical success rates of **69.09% for Basic** and **62.50% for Advanced**.
+FoamBench assigns a grade of 1 for `NMSE < 0.1`, 0.5 for `0.1 ≤ NMSE < 0.3`, and 0 otherwise.
+Physical success requires successful execution and a grade of 1. Each metric includes every case in its scope.
 
 ## Community
 
