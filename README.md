@@ -134,19 +134,31 @@ The repository also includes the `/foam` Claude Code skill. See the [MCP guide](
 
 ## Reported Benchmark Results
 
-We evaluated Foam-Agent [`e7dd886`](https://github.com/csml-rpi/Foam-Agent/commit/e7dd886561f41bae0414e8bf91559f4fc3b96162) on the full [FoamBench](https://arxiv.org/abs/2509.20374) suite from [CFDLLMBench V2](https://github.com/NREL-Theseus/cfdllmbench/tree/40807ed0c3539561f4f06e513329998b85b5bade/FoamBench/Dataset).
-The run used `gpt-6-luna` and OpenFOAM Foundation v10.
-Five cases ran in parallel in careful mode, with sequential input generation and Visual Review enabled.
+The table shows results for the latest Foam-Agent `main` and the earlier Luna baseline on the full [FoamBench](https://arxiv.org/abs/2509.20374) suite from [CFDLLMBench V2](https://github.com/NREL-Theseus/cfdllmbench/tree/40807ed0c3539561f4f06e513329998b85b5bade/FoamBench/Dataset).
+Both runs used OpenFOAM Foundation v10 and ran five cases in parallel in careful mode, with sequential input generation and Visual Review enabled.
 The limits were 15 runtime repair rounds, five visual reruns, one hour per solver attempt, and four hours per case.
+Raising the runtime repair limit to 25 rounds may improve success rates by giving difficult cases more opportunities to recover.
 
-| Scope | Execution success rate | Mean FoamBench NMSE grade | Physical success rate |
-|---|---:|---:|---:|
-| Basic (110 cases) | 98.18% | 86.82% | 80.91% |
-| Advanced (16 cases) | 68.75% | 62.50% | 56.25% |
-| Overall (126 cases) | 94.44% | 83.73% | 77.78% |
+| Scope | Model | Execution success rate | Mean FoamBench NMSE grade | Physical success rate |
+|---|---|---:|---:|---:|
+| Basic (110 cases) | `gpt-6-luna` | 98.18% | 86.82% | 80.91% |
+| Basic (110 cases) | `gpt-6.2-sol` | 99.09% | 90.00% | 84.55% |
+| Advanced (16 cases) | `gpt-6-luna` | 68.75% | 62.50% | 56.25% |
+| Advanced (16 cases) | `gpt-6.2-sol` | 68.75% | 84.38% | 62.50% |
+| Overall (126 cases) | `gpt-6-luna` | 94.44% | 83.73% | 77.78% |
+| Overall (126 cases) | `gpt-6.2-sol` | 95.24% | 89.29% | 81.75% |
 
 FoamBench assigns a grade of 1 for `NMSE < 0.1`, 0.5 for `0.1 ≤ NMSE < 0.3`, and 0 otherwise.
-Physical success requires successful execution and a grade of 1. Each metric includes every case in its scope.
+Physical success requires successful execution and a grade of 1. Each benchmark score includes every case in its scope.
+
+### Text tokens per case
+
+| Model | Min | 25% | 50% | 75% | Max |
+|---|---:|---:|---:|---:|---:|
+| `gpt-6-luna` | 168k | 525k | 821k | 1,246k | 5,607k |
+| `gpt-6.2-sol` | 179k | 526k | 812k | 1,334k | 10,366k |
+
+Values estimate prompt and response tokens per case across the full suite.
 
 ## Community
 
@@ -154,7 +166,8 @@ Chinese-speaking users can add **ZDSJTUCFD** on WeChat to request an invitation 
 
 ## Citation
 
-If you use Foam-Agent in your research, please cite our paper:
+If you use Foam-Agent or CFDLLMBench in your research, please cite the corresponding paper.
+
 ```bibtex
 @article{yue2025foam,
     title = {Foam-Agent: A large language model-based multi-agent framework for automating computational fluid dynamics workflows},
@@ -166,4 +179,16 @@ If you use Foam-Agent in your research, please cite our paper:
     author = {Ling Yue and Nithin Somasekharan and Tingwen Zhang and Yadi Cao and Zhangze Chen and Shimin Di and Shaowu Pan}
 }
 
+@article{somasekharan2025cfdllmbench,
+    title = {{CFDLLMBench}: A Benchmark Suite for Evaluating Large Language Models in Computational Fluid Dynamics},
+    author = {Somasekharan, Nithin and Yue, Ling and Cao, Yadi and Li, Weichao and Emami, Patrick and Bhargav, Pochinapeddi Sai and Acharya, Anurag and Xie, Xingyu and Pan, Shaowu},
+    journal = {Journal of Data-centric Machine Learning Research},
+    volume = {3},
+    number = {13},
+    pages = {1--40},
+    year = {2026},
+    month = {2},
+    publisher = {JMLR.org},
+    url = {https://openreview.net/forum?id=kTcH1MnkjY}
+}
 ```
