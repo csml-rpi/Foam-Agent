@@ -18,6 +18,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "src")]
 from config import Config
 from main import initialize_state
 from services import mesh, meshing
+from utils import get_embedding_model
 
 
 @pytest.fixture(autouse=True)
@@ -1057,15 +1058,6 @@ def test_embedding_max_seq_length_env(monkeypatch):
 
 @pytest.mark.parametrize("cap,expected", [(None, 32768), (512, 512)])
 def test_embedding_max_seq_length_reaches_the_model(monkeypatch, cap, expected):
-    # offline_models replaces utils.get_embedding_model wholesale; load an
-    # untouched copy of the module so the real factory is what gets tested,
-    # with only the model class stubbed (network stays blocked).
-    import importlib.util
-    spec = importlib.util.spec_from_file_location(
-        "utils_under_test", Path(__file__).resolve().parents[1] / "src" / "utils.py")
-    utils = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(utils)
-
     class _SentenceTransformer:
         max_seq_length = 32768
 
@@ -1073,9 +1065,9 @@ def test_embedding_max_seq_length_reaches_the_model(monkeypatch, cap, expected):
         def __init__(self, model_name, **kwargs):
             self._client = _SentenceTransformer()
 
-    monkeypatch.setattr(utils, "HuggingFaceEmbeddings", _Embeddings)
+    monkeypatch.setattr("langchain_huggingface.HuggingFaceEmbeddings", _Embeddings)
     cfg = Config(embedding_provider="huggingface", embedding_max_seq_length=cap)
-    assert utils.get_embedding_model(cfg)._client.max_seq_length == expected
+    assert get_embedding_model(cfg)._client.max_seq_length == expected
 
 
 # Excerpt of a real checkMesh -allGeometry run on a snappyHexMesh level-3
@@ -1105,8 +1097,14 @@ def test_concave_face_plane_check_alone_is_not_an_error(tmp_path):
     assert _scan(tmp_path, _CONCAVE, 1) == []
 
 
-def test_concave_check_does_not_mask_a_real_failure(tmp_path):
-    errors = _scan(tmp_path, _CONCAVE + _PYRAMIDS, 2)
+@pytest.mark.parametrize("other_failure", [
+    _PYRAMIDS,
+    "  **Error in coupled point location: 1 faces have their 0th or consecutive vertex "
+    "not opposite their coupled equivalent. Average mismatch 0.\n",
+    "    Faces with invalid vertex labels found,  number of faces: 1\n",
+])
+def test_concave_check_does_not_mask_a_real_failure(tmp_path, other_failure):
+    errors = _scan(tmp_path, other_failure + _CONCAVE, 2)
     assert errors and "Failed 2 mesh checks" in errors[0]
 
 
