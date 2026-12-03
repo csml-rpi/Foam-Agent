@@ -7,7 +7,7 @@ from typing import Any, List
 
 from utils import is_initial_time_dir, _is_numeric_name, run_command, is_processor_dir
 from .solver_execution import check_solver_execution, snapshot_result_fields
-from .execution_logs import archive_native_logs, snapshot_execution_logs, current_execution_logs, check_execution_outputs
+from .execution_logs import archive_native_logs, snapshot_execution_logs, execution_log_context, check_execution_outputs
 from .case_inputs import is_declared_input
 from .case_paths import safe_case_path
 
@@ -175,29 +175,4 @@ def _cleanup_run_artifacts(case_dir: str, *, protected_inputs=()) -> None:
 
 def _execution_output(case_dir: str, logs_before: dict) -> str:
     """Return recent process output as diagnostic context for the Reviewer."""
-    root = Path(case_dir)
-    command_logs = sorted(
-        current_execution_logs(root, logs_before, include_unverified=True),
-        key=lambda path: path.stat().st_mtime_ns,
-        reverse=True,
-    )[:3]
-    paths = command_logs
-    excerpts: List[str] = []
-    remaining = 32_000
-    for path in paths:
-        if remaining <= 0:
-            break
-        if path.is_symlink():
-            continue
-        try:
-            with path.open("rb") as stream:
-                stream.seek(0, 2)
-                stream.seek(max(0, stream.tell() - min(8_000, remaining)))
-                data = stream.read(min(8_000, remaining))
-        except OSError:
-            continue
-        content = data.decode("utf-8", errors="replace")
-        if content.strip():
-            remaining -= len(data)
-            excerpts.append(f"[{path.name}: recent output]\n{content}")
-    return "\n\n".join(excerpts)
+    return execution_log_context(case_dir, logs_before)

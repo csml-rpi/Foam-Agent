@@ -90,9 +90,10 @@ For an existing case, call `run_case` with:
 
 `user_requirement`, `case_subdir`, `custom_mesh_path`, `openfoam_target`, and
 `overwrite_output` are optional for `run_case`. It also accepts `execution_mode`
-(default `careful`), `input_writer_generation_mode`, and `max_static_review_retries`
-(default `10`). These overrides apply to that invocation; individual tools use
-the server's target configuration. Standalone `input_writer` accepts the mode and
+(default `careful`), `input_writer_generation_mode`, `max_static_review_retries`
+(default `10`), and `enable_visual_review` (default `true`). These overrides apply
+to that invocation; individual tools use the server's target configuration.
+Standalone `input_writer` accepts the mode and
 generation override. See [execution modes](usage.md#execution-modes-and-static-review)
 and [existing cases](usage.md#existing-cases).
 
@@ -135,7 +136,20 @@ Structured execution errors keep `file` and `error_content`; an optional
 errors so review has the complete execution evidence. Standalone `run` keeps its
 string-based error list and includes this context in each corresponding string.
 
-`run_case` returns `status`, `message`, `visualization_error`, `case_dir`, `report_dir`, `errors`, `termination_reason`, and the aggregated initial mesh/solver `static_review` (or `null` if unavailable). This report is not refreshed after runtime repairs. Static findings are separate from runtime `errors`. Simulation success with failed visualization is `partial_success` with message `Simulation completed successfully, but visualization failed.` Standalone `visualization` raises an error on failure.
+`run_case` returns `status`, `message`, `visualization_error`, `case_dir`, `report_dir`,
+`errors`, `termination_reason`, the aggregated initial mesh/solver `static_review`,
+and the final `visual_review` summary (or `null` when unavailable). The summary
+contains `action`, `summary`, `uncertainty`, `evidence` IDs and `required_verification`.
+The static review
+report is not refreshed after runtime repairs; static findings are separate from runtime `errors`.
+
+[Visual Review](usage.md#visual-review) runs after successful native execution by
+default. It inspects current result images and uses the existing repair workflow
+when a correction is needed. An unresolved advisory review keeps a completed
+workflow and records the limit in `visual_review`. When verification is required
+or its scope could not be established, the retained native result is delivered
+with `partial_success`. Failed presentation plots also produce
+`partial_success`. Standalone `visualization` raises an error on failure.
 
 ## Claude Code Skill
 

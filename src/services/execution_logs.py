@@ -76,6 +76,31 @@ def snapshot_execution_logs(case):
     return {p.relative_to(root).as_posix(): _signature(p) for p in execution_log_candidates(root)}
 
 
+def execution_log_context(case_dir, before=None):
+    """Bounded current log tails shared by execution diagnosis and result review."""
+    paths = sorted(current_execution_logs(Path(case_dir), before or {}, include_unverified=True),
+                   key=lambda path: path.stat().st_mtime_ns, reverse=True)[:3]
+    excerpts = []
+    remaining = 32_000
+    for path in paths:
+        if remaining <= 0:
+            break
+        if path.is_symlink():
+            continue
+        try:
+            with path.open("rb") as stream:
+                stream.seek(0, 2)
+                stream.seek(max(0, stream.tell() - min(8_000, remaining)))
+                data = stream.read(min(8_000, remaining))
+        except OSError:
+            continue
+        content = data.decode("utf-8", errors="replace")
+        if content.strip():
+            remaining -= len(data)
+            excerpts.append(f"[{path.name}: recent output]\n{content}")
+    return "\n\n".join(excerpts)
+
+
 def is_native_log(path):
     """Native headers establish log ownership; an arbitrary name does not."""
     if path.name in {"Allrun", "Allmesh", "generate_mesh.py"} or path.is_symlink() or not path.is_file():

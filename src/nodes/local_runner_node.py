@@ -39,7 +39,7 @@ def local_runner_node(state: dict[str, Any]) -> dict[str, Any]:
         log_review(str(error_logs), "error_logs")
     else:
         print("Allrun executed successfully without errors.")
-        state["workflow_status"] = "success"
+        state["workflow_status"] = "reviewing" if state["config"].enable_visual_review else "success"
         state["termination_reason"] = None
 
     print("</runner>")

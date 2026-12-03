@@ -1,7 +1,7 @@
 from logger import print
 # config.py
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from openfoam_target import normalise_openfoam_target
@@ -21,6 +21,9 @@ class Config:
     recursion_limit: int | None = None
     execution_mode: str = "careful"
     max_static_review_retries: int = 10  # Shared by both initial stage reviews
+    enable_visual_review: bool = field(default=True, kw_only=True)
+    max_visual_review_reruns: int = field(default=5, kw_only=True)
+    max_visual_review_observations: int = field(default=6, kw_only=True)  # Per successfully executed result
     # Input writer generation mode:
     # - "sequential_dependency": generate files sequentially; use already-generated files as context to enforce consistency.
     # - "parallel_no_context": generate files in parallel without cross-file context (faster, may need more reviewer iterations).
@@ -76,7 +79,8 @@ class Config:
         # one node; its longest repair route visits meshing planner, backend,
         # solver planner, writer and static review (five nodes per shared retry).
         static_steps = 5 * self.max_static_review_retries + 1 if self.static_review_enabled else 0
-        return self.recursion_limit + static_steps
+        visual_steps = 7 * self.max_visual_review_reruns + 1 if self.enable_visual_review else 0
+        return self.recursion_limit + static_steps + visual_steps + 1  # Result delivery
 
     def __post_init__(self) -> None:
         """Load config overrides from environment variables.
@@ -119,6 +123,11 @@ class Config:
             raise ValueError("input_writer_generation_mode must be sequential_dependency or parallel_no_context.")
         if not isinstance(self.max_static_review_retries, int) or self.max_static_review_retries < 0:
             raise ValueError("max_static_review_retries must be a non-negative integer.")
+        if not isinstance(self.enable_visual_review, bool):
+            raise ValueError("enable_visual_review must be a boolean.")
+        if (type(self.max_visual_review_reruns) is not int or self.max_visual_review_reruns < 0
+                or type(self.max_visual_review_observations) is not int or self.max_visual_review_observations < 1):
+            raise ValueError("Visual review requires integer budgets with non-negative reruns and at least one observation.")
 
         def _env_nonempty(key: str) -> str | None:
             v = os.getenv(key)

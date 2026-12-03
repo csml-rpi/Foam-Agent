@@ -35,6 +35,8 @@ def offline_models(monkeypatch):
 @pytest.fixture
 def mesh_services(monkeypatch):
     monkeypatch.setattr(meshing, "read_patch_bounds", lambda _: {"wall": [0, 1, 0, 1, 0, 1]})
+    monkeypatch.setattr(meshing, "run_openfoam_utility", lambda argv, **kwargs:
+                        subprocess.CompletedProcess(argv, 0, "Mesh OK.\n", ""))
     monkeypatch.setattr(meshing, "retrieve_mesh_reference", lambda *a: dict(
         case=None, content="", script="", reason="Supplied test mesh"))
     return SimpleNamespace(mesh=mesh, meshing=meshing)
@@ -60,7 +62,7 @@ def _operations(*commands, stage="solver"):
 
 
 def _state(case, **updates):
-    state = initialize_state("Run the supplied case", Config(execution_mode="fast", max_loop=3))
+    state = initialize_state("Run the supplied case", Config(execution_mode="fast", max_loop=3, enable_visual_review=False))
     state.update(
         case_dir=str(case), mesh_type="standard_mesh", mesh_source=None, mesh_script_action="none",
         solver_operations=_operations("icoFoam"), mesh_boundary_plan=[], dir_structure={},
@@ -78,6 +80,151 @@ def _solver_state(case, llm=None):
                  requires_visualization=False, review_analysis="Apply the declared correction",
                  rewrite_plan=None, tutorial_reference="", case_solver="icoFoam")
     return {**state, **load_case_files(state)}
+
+
+def test_reference_advice_checks_a_claimed_user_change_before_writing(tmp_path):
+    from services.input_writer import initial_write
+    from services.plan import build_reference_advice
+
+    target = dict(folder_name="0", file_name="U")
+    original = "internalField uniform (0.5 0 0);"
+    reference = ("<tutorials><directory_begin>directory name: 0\n<file_begin>file name: U\n"
+                 f"<file_content>{original}</file_content></file_end></directory_end></tutorials>")
+    answers = iter([
+        {"per_file": [{**target, "classification": "modify", "delta": "Set the initial velocity to zero",
+                       "change_basis": {"requirement_clauses": ["R2"]}}]},
+        {"per_file": [{**target, "classification": "copy"}]},
+    ])
+    client = SimpleNamespace(invoke=lambda *a, **kw: next(answers))
+    request = "Set the outlet pressure to zero."
+    advice = build_reference_advice(request, "", reference, [target], client)
+    initial_write(str(tmp_path), [target], request, reference, "solver", operations=[],
+                  similar_case_advice=advice.model_dump(), llm_service=client, config=Config())
+    assert (tmp_path / "0/U").read_text() == original
+
+
+def test_reference_copy_uses_the_writer_index_for_a_renamed_input(tmp_path):
+    from services.input_writer import initial_write
+    from services.plan import build_reference_advice
+
+    task = dict(folder_name="system", file_name="solverSettings")
+    reference = ("<tutorials><directory_begin>directory name: system\n"
+                 "<file_begin>file name: settings\n<file_content>value 3;\n"
+                 "</file_content></file_end></directory_end></tutorials>")
+    paths = iter(["tutorial/system/settings", "system/settings"])
+    prompts = []
+
+    def invoke(prompt, *args, **kwargs):
+        prompts.append(prompt)
+        return {"per_file": [{**task, "classification": "copy", "reference_file": next(paths)}]}
+
+    client = SimpleNamespace(invoke=invoke)
+    advice = build_reference_advice("Use the supplied settings.", "", reference, [task], client)
+    assert '<copy_sources>["system/settings"]</copy_sources>' in prompts[0]
+    assert "tutorial/system/settings is absent from copy_sources" in prompts[1]
+    initial_write(str(tmp_path), [task], "", reference, "solver", operations=[],
+                  similar_case_advice=advice.model_dump(), llm_service=client, config=Config())
+    assert (tmp_path / "system/solverSettings").read_text() == "value 3;\n"
+
+
+def test_initial_writer_copies_distinct_reference_paths_verbatim(tmp_path):
+    from services.input_writer import initial_write
+
+    bodies = {'.material': 'hidden\n\n\ncoefficients\n', 'material': 'visible\ncoefficients\n'}
+    tasks = [dict(folder_name=folder, file_name='data') for folder in bodies]
+    reference = '<tutorials>' + ''.join(
+        f'<directory_begin>directory name: {folder}\n<file_begin>file name: data\n'
+        f'<file_content>{body}</file_content></file_end></directory_end>'
+        for folder, body in bodies.items()) + '</tutorials>'
+    result = initial_write(str(tmp_path), tasks, 'Keep both input datasets', reference, 'solver',
+                           similar_case_advice={'per_file': [dict(task, classification='copy') for task in tasks]})
+    assert set(result['written_files']) == {f'{folder}/data' for folder in bodies}
+    for folder, body in bodies.items():
+        assert (tmp_path / folder / 'data').read_bytes() == body.encode()
+
+
+def test_runtime_repair_transfers_complete_selected_reference_input(tmp_path):
+    from nodes.input_writer_node import input_writer_node
+    from router_func import route_after_input_writer
+    from services.review import review_solver
+    from services.stage_plan import render_stage_script
+
+    target = _put(tmp_path, 'constant/materialData', 'incomplete dictionary')
+    data = 'coefficients\n{\n' + ''.join(f'    c{i} 1.234567890123e-17;\n' for i in range(4096)) + '}\n'
+    reference = ('<tutorials><directory_begin>directory name: constant\n'
+        '<file_begin>file name: validatedData\n<file_content>' + data +
+        '</file_content></file_end></directory_end></tutorials>')
+    invokes = []
+
+    def review(prompt, system):
+        assert not invokes, 'A reference transfer must not ask a model to transcribe the file'
+        invokes.append(prompt)
+        assert 'Unexpected end of dictionary' in prompt and 'reference_file' in system
+        return json.dumps(dict(action='repair_solver', operations=None, operation_request=None,
+            target_files=[dict(file='constant/materialData', stage='solver',
+                reference_file='constant/validatedData', changes='Restore the unchanged required material dataset')],
+            diagnosis='The generated material data is incomplete', evidence=['The dictionary read stopped at EOF'],
+            reason='The reference supplies the complete compatible data without modifications'))
+
+    state = _solver_state(tmp_path, SimpleNamespace(invoke=review))
+    _put(tmp_path, 'Allrun', render_stage_script(state['solver_operations']))
+    state.update(tutorial_reference=reference, error_logs=[
+        dict(file='constant/materialData', error_content='Unexpected end of dictionary')])
+
+    state.update(review_solver(state))
+    state.update(input_writer_node(state))
+
+    assert target.read_bytes() == data.encode()
+    assert state['updated_files'] == ['constant/materialData'] and not state['error_logs']
+    assert route_after_input_writer(state) == 'local_runner'
+
+
+@pytest.mark.parametrize('revised_edit_applies', [False, True])
+def test_unapplied_runtime_repair_returns_to_review_once(tmp_path, monkeypatch, revised_edit_applies):
+    writer = importlib.import_module('nodes.input_writer_node')
+    from router_func import route_after_input_writer
+    from services.review import review_solver
+    from services.stage_plan import render_stage_script
+
+    native_error = dict(file='log.solver', error_content='Required entry is undefined')
+    field = _put(tmp_path, 'system/controls', 'existing 1;\n')
+    write_calls = []
+
+    def rewrite(**kwargs):
+        write_calls.append(kwargs['rewrite_plan'])
+        changed = len(write_calls) == 2 and revised_edit_applies
+        if changed:
+            field.write_text('existing 1;\nrequired 2;\n')
+        return dict(updated_files=['system/controls'] if changed else [], error_logs=[])
+
+    def revised(prompt, system):
+        assert 'Required entry is undefined' in prompt
+        assert 'No solver run followed' in prompt
+        return json.dumps(dict(action='repair_solver', operations=None, operation_request=None,
+            target_files=[dict(file='system/controls', stage='solver', changes='Add required entry')],
+            diagnosis='The entry is missing', evidence=['Current file lacks the required key'],
+            reason='Supply the required input before retrying the native solver'))
+
+    state = _solver_state(tmp_path, SimpleNamespace(invoke=revised))
+    _put(tmp_path, 'Allrun', render_stage_script(state['solver_operations']))
+    state.update(error_logs=[native_error], repair_source='runtime', loop_count=1,
+                 rewrite_plan={'target_files': [dict(file='system/controls', stage='solver',
+                     changes='Apply the prior proposal')]})
+    monkeypatch.setattr(writer, 'rewrite_files', rewrite)
+    state.update(writer.input_writer_node(state))
+    assert state['error_logs'][0] == native_error
+    assert not state['solver_execution']['executed']
+    assert route_after_input_writer(state) == 'solver_reviewer'
+
+    state.update(review_solver(state))
+    state.update(writer.input_writer_node(state))
+    assert len(write_calls) == 2
+    if revised_edit_applies:
+        assert 'required 2;' in field.read_text()
+        assert route_after_input_writer(state) == 'local_runner'
+    else:
+        assert state['termination_reason'] == 'repair_made_no_progress'
+        assert route_after_input_writer(state) == '__end__'
 
 
 def test_standard_mesh(mesh_services, tmp_path, monkeypatch):
@@ -104,8 +251,30 @@ def test_standard_mesh(mesh_services, tmp_path, monkeypatch):
                                      action="create", changes="Create the declared startup input")])
     result = mesh_services.meshing.execute_meshing(state, mesh_services.meshing.standard_meshing)
     assert not result["error_logs"]
+    assert result["mesh_info"]["check_mesh_passed"]
+    assert result["mesh_execution"]["quality_checks"][0]["argv"][0] == "checkMesh"
     assert (tmp_path / "Allmesh").read_text() == script
     assert (tmp_path / "mesh-result").read_text() == "supplied startup\n"
+
+
+def test_final_mesh_quality_failure_reaches_mesh_reviewer(mesh_services, tmp_path, monkeypatch):
+    from router_func import route_after_meshing
+
+    _poly_mesh(tmp_path)
+    def check(argv, **kwargs):
+        inspection = Path(argv[argv.index('-case') + 1])
+        points = 'constant/polyMesh/points'
+        assert (inspection / points).read_bytes() == (tmp_path / points).read_bytes()
+        assert (inspection / 'system/controlDict').is_file()
+        _put(inspection, 'constant/polyMesh/sets/badCells', 'Native diagnostic output')
+        return subprocess.CompletedProcess(argv, 0, 'Failed 1 mesh checks.\n', '')
+    monkeypatch.setattr(mesh_services.meshing, 'run_openfoam_utility', check)
+    state = _state(tmp_path, mesh_script_action='none')
+    result = mesh_services.meshing.execute_meshing(state, mesh_services.meshing.standard_meshing)
+    assert route_after_meshing({**state, **result}) == 'mesh_reviewer'
+    assert 'Failed 1 mesh checks' in result['error_logs'][0]['error_content']
+    assert not (tmp_path / 'system/controlDict').exists()
+    assert not (tmp_path / 'constant/polyMesh/sets').exists()
 
 
 def test_gmsh_mesh(mesh_services, tmp_path):
@@ -174,10 +343,11 @@ def test_pending_physical_operations(mesh_services, tmp_path, monkeypatch):
     planner = importlib.import_module('nodes.solver_planner_node')
     monkeypatch.setattr(planner, "prepare_solver_context", lambda _: dict(
         dir_counts_str="", dir_structure_reference="", tutorial_reference=""))
-    monkeypatch.setattr(planner, "_build_advice", lambda *a: plans.SimilarCaseAdviceModel())
+    monkeypatch.setattr(planner, "build_reference_advice", lambda *a: plans.SimilarCaseAdviceModel())
 
     def plan(requirement, *args, **kwargs):
-        assert "setFields" in requirement
+        assert requirement == state["user_requirement"]
+        assert kwargs["case_context"]["pending_operations"] == operations
         return plans.OpenFOAMPlanModel(operations=operations, subtasks=[])
 
     monkeypatch.setattr(planner, "decompose_to_subtasks", plan)
@@ -186,6 +356,24 @@ def test_pending_physical_operations(mesh_services, tmp_path, monkeypatch):
     state.update(input_writer_node(state))
     assert not state["error_logs"] and state["pending_solver_operations"] == []
     assert (tmp_path / "Allrun").read_text().count("setFields") == 1
+
+
+def test_controlled_remesh_retains_solver_plan_and_declared_file_repair(mesh_services, tmp_path):
+    from router_func import route_after_meshing
+
+    _poly_mesh(tmp_path)
+    change = dict(file='system/fvSolution', stage='solver', changes='Apply the declared trial solver tolerance')
+    client = SimpleNamespace(invoke=lambda *a, **kw: pytest.fail('A controlled trial already owns its physical plan'))
+    state = _state(tmp_path, llm_service=client, solver_planned=True, replan_solver=True,
+        repair_source='visual_review', visual_review_study={'pending': 0},
+        rewrite_plan={'target_files': [change]})
+
+    state.update(mesh_services.meshing.execute_meshing(state, lambda _: {'error_logs': []}))
+
+    assert not state['error_logs']
+    assert state['solver_operations'] == _operations('icoFoam')
+    assert state['rewrite_plan'] == {'target_files': [change]}
+    assert route_after_meshing(state) == 'input_writer'
 
 
 @pytest.mark.parametrize("stage", ["mesh", "solver"])
@@ -426,6 +614,24 @@ def test_hpc_monitor_failure_cancels_and_confirms_before_returning(
     assert calls.count("squeue") == 2
 
 
+def test_cancelled_queued_job_can_retry_identical_inputs(tmp_path, monkeypatch):
+    from nodes import hpc_runner_node as runner
+
+    state = _solver_state(tmp_path)
+    _put(tmp_path, "Allrun", "icoFoam\n")
+    _put(tmp_path, "system/controlDict", "application icoFoam;\n")
+    jobs = iter([dict(status="CANCELLED", executed=False, returncode=1),
+                 dict(status="COMPLETED", executed=True, returncode=0)])
+    monkeypatch.setattr(runner, "run_stage_hpc", lambda *args: next(jobs))
+    monkeypatch.setattr(runner, "check_logs_for_errors", lambda *a, **kw: [])
+    first = runner.hpc_runner_node(state)
+    assert first["error_logs"] and not first["solver_execution"]["executed"]
+    assert not first["failed_run_inputs"]
+    second = runner.hpc_runner_node({**state, **first})
+    assert second["solver_execution"]["executed"] and not second["error_logs"]
+    assert second["last_run_input_fingerprint"] == first["last_run_input_fingerprint"]
+
+
 def test_cancelled_mcp_run_keeps_case_locked_until_native_work_returns(tmp_path, monkeypatch):
     """Cancelling a client wait must not allow a second tool to overwrite its case."""
     server = importlib.import_module("src.mcp.fastmcp_server")
@@ -547,7 +753,7 @@ def reported_workflow(tmp_path, monkeypatch):
         loop_count=state["loop_count"] + 1, repairing_mesh=False,
         rewrite_plan={"target_files": [dict(file="0/U", stage="solver", changes="Correct dimensions")]},
         review_analysis="Correct dimensions using the native field convention"))
-    yield app, Config(case_dir=str(tmp_path / "output"), execution_mode="fast")
+    yield app, Config(case_dir=str(tmp_path / "output"), execution_mode="fast", enable_visual_review=False)
     # Imported original/ trees are deliberately read-only.
     for path in tmp_path.rglob("*"):
         if not path.is_symlink():
@@ -763,6 +969,50 @@ def test_report_diagnostics_preserve_workflow_outcome(reported_workflow, monkeyp
     assert "<workflow_report" not in (Path(config.case_dir) / "workflow.log").read_text()
     if scenario == "status_notice":
         assert (Path(config.case_dir) / ".foamagent/workflow_report.html").is_file()
+
+
+def test_script_eof_syntax_check_never_executes_the_program_or_user_startup(tmp_path, monkeypatch):
+    from services.stage_plan import check_stage_script
+
+    marker = tmp_path / 'executed'
+    startup = _put(tmp_path, 'startup.sh', f'touch {marker}\n')
+    monkeypatch.setenv('BASH_ENV', str(startup))
+    program = f'#!/bin/bash\nprintf "%s" "$(touch {marker})"'
+    operations = [dict(stage='solver', executor='script', command=program,
+                       purpose='Only validate, never run the approved program',
+                       required_inputs=[], generated_inputs=[])]
+    _put(tmp_path, 'Allrun', program + '\n')
+    assert check_stage_script(str(tmp_path), operations, 'solver') == []
+    assert not marker.exists()
+
+
+def test_mesh_planner_receives_installed_dictionary_contents_as_reference_data(tmp_path, monkeypatch):
+    native = tmp_path / 'runtime'
+    native.mkdir()
+    text = 'FoamFile { class dictionary; }\nconvertToMeters 0.125;\n'
+    (native / 'resource').write_text(text)
+    monkeypatch.setenv('FOAM_TUTORIALS', str(native))
+    state = _state(tmp_path)
+    original = state['user_requirement']
+    reference = dict(case=None, reason='Selected native fixture', content='Selected reference',
+                     script='blockMesh -dict "$FOAM_TUTORIALS/resource"')
+    state['mesh_reference'] = reference
+
+    class Model:
+        def invoke(self, user, system, **kwargs):
+            assert text.splitlines()[-1] in user
+            return meshing.MeshingPlan.model_validate(dict(
+                mesh_type='standard_mesh', mesh_script_action='build_and_run', mesh_source='',
+                mesh_subtasks=[], boundary_plan=[], final_reconstruction=None,
+                operations=[dict(stage='mesh', executor='script', command=reference['script'],
+                                 purpose='Use selected installed native source',
+                                 required_inputs=[], generated_inputs=[])]))
+
+    state['llm_service'] = Model()
+    result = meshing.plan_meshing(state)
+    assert result['mesh_reference']['native_dictionary_references']['files'][0]['content'] == text
+    assert 'native_dictionary_references' not in reference
+    assert state['user_requirement'] == original
 
 
 def test_budget_env_overrides_apply_before_recursion_limit(monkeypatch):
