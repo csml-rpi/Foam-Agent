@@ -1042,6 +1042,41 @@ def _mesh_script_runner(state):
     return run_command
 
 
+def _copy_inspection_system(case, inspection):
+    """Keep case dictionaries and their dependencies, excluding root time controls."""
+    system = case / 'system'
+    target = inspection / 'system'
+    reject_symbolic_links(system)
+    if not system.is_dir():
+        target.mkdir()
+        return
+
+    def exclude_time_controls(directory, names):
+        return {'controlDict', 'controlDict.gz'} if Path(directory) == system else set()
+
+    shutil.copytree(system, target, symlinks=True, ignore=exclude_time_controls)
+    # Snapshot shared inputs outside the mirrored trees. A link back to the
+    # original would expose live case files to the inspection process.
+    links = [path for path in target.rglob('*') if path.is_symlink()]
+    for link in links:
+        destination = link.readlink()
+        if destination.is_absolute():
+            continue
+        source = system / link.relative_to(target)
+        location = Path(os.path.abspath(source.parent / destination))
+        if location.is_relative_to(system) or location.is_relative_to(case / 'constant'):
+            continue
+        if source.is_file():
+            link.unlink()
+            shutil.copyfile(source, link)
+        elif source.is_dir():
+            shared = source.resolve()
+            if not shared.is_relative_to(case) or shared == case or shared.is_relative_to(case / '.foamagent'):
+                raise ValueError(f"Cannot snapshot a directory outside case inputs: {source}")
+            link.unlink()
+            shutil.copytree(shared, link, symlinks=True)
+
+
 def _check_delivered_meshes(state, mesh_directories, execution):
     """Check final meshes with case dictionaries and isolated time controls."""
     case = Path(state["case_dir"]).resolve()
@@ -1053,17 +1088,7 @@ def _check_delivered_meshes(state, mesh_directories, execution):
         # Native checkMesh can write diagnostic cell, face and point sets.
         shutil.copytree(case / 'constant', inspection / 'constant', symlinks=True,
                         ignore=shutil.ignore_patterns("sets"))
-        # Keep region dictionaries and relative includes together. Only the
-        # inspection time controls are supplied by the framework.
-        system = case / 'system'
-        reject_symbolic_links(system)
-        if system.is_dir():
-            def exclude_time_controls(directory, names):
-                return {'controlDict', 'controlDict.gz'} if Path(directory) == system else set()
-
-            shutil.copytree(system, inspection / 'system', symlinks=True, ignore=exclude_time_controls)
-        else:
-            (inspection / 'system').mkdir()
+        _copy_inspection_system(case, inspection)
         (inspection / 'system/controlDict').write_text(
             "FoamFile { version 2.0; format ascii; class dictionary; object controlDict; }\n"
             "startFrom startTime; startTime 0; stopAt endTime; endTime 1; deltaT 1;\n"
