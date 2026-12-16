@@ -13,7 +13,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-from openfoam_target import database_path_for_config, generation_convention, runtime_openfoam_target
+from openfoam_target import ESI_V2006, database_path_for_config, generation_convention, runtime_openfoam_target
 from utils import load_case_files, run_command, run_openfoam_utility, reject_symbolic_links, case_file_key, resolve_case_file, is_processor_dir, _is_numeric_name, is_initial_time_dir
 from .input_writer import initial_write, build_allrun, rewrite_files
 from .case_paths import safe_case_path, safe_case_relative_from_text, safe_case_relative_path
@@ -1042,6 +1042,22 @@ def _mesh_script_runner(state):
     return run_command
 
 
+def _write_v2006_check_dictionaries(system):
+    """v2006 checkMesh constructs an fvMesh even for geometry-only checks."""
+    system.mkdir(exist_ok=True)
+    (system / "fvSchemes").write_text(
+        "FoamFile { version 2.0; format ascii; class dictionary; object fvSchemes; }\n"
+        "ddtSchemes { default Euler; }\n"
+        "gradSchemes { default Gauss linear; }\n"
+        "divSchemes { default none; }\n"
+        "laplacianSchemes { default Gauss linear corrected; }\n"
+        "interpolationSchemes { default linear; }\n"
+        "snGradSchemes { default corrected; }\n")
+    (system / "fvSolution").write_text(
+        "FoamFile { version 2.0; format ascii; class dictionary; object fvSolution; }\n"
+        "solvers {}\n")
+
+
 def _check_delivered_meshes(state, mesh_directories, execution):
     """Check final constant meshes without depending on solver startup inputs."""
     case = Path(state["case_dir"]).resolve()
@@ -1061,6 +1077,8 @@ def _check_delivered_meshes(state, mesh_directories, execution):
         runtime = runtime_openfoam_target(state["config"])
         runner = _native_mesh_runners(state).get("utility_runner", run_openfoam_utility)
         for region in mesh_directories:
+            if runtime == ESI_V2006:
+                _write_v2006_check_dictionaries(inspection / "system" / region)
             check_native_mesh(str(case), state['config'].max_time_limit, runtime, runner, execution,
                               region=region, inspection_case=inspection)
     except HpcWorkflowStop as stop:
