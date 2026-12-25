@@ -708,7 +708,7 @@ def test_standalone_run_preserves_script_and_forwards_request(tmp_path, monkeypa
     response = asyncio.run(run(server.RunSimulationRequest(case_dir=str(tmp_path), timeout=17),
                                SimpleNamespace(info=log, error=log)))
     assert response.status == "success" and not response.errors
-    assert calls == [dict(case_dir=str(tmp_path), timeout=17, max_retries=3,
+    assert calls == [dict(case_dir=str(tmp_path), timeout=17, max_retries=1, protected_inputs=[],
                           openfoam_target=server.runtime_openfoam_target(server.global_config))]
     assert script.read_text() == "#!/bin/bash\ncustomSolver --user-option\n"
 
@@ -1111,3 +1111,206 @@ def test_concave_check_does_not_mask_a_real_failure(tmp_path, other_failure):
 def test_real_mesh_check_failure_is_still_an_error(tmp_path):
     errors = _scan(tmp_path, _PYRAMIDS, 1)
     assert errors and "Failed 1 mesh checks" in errors[0]
+
+
+def test_mcp_resumes_live_case_without_implicit_solve(mesh_services, tmp_path, monkeypatch):
+    """A new client can plan from an edited mesh case, inspect the setup, and stop."""
+    from services import interactive
+    server = importlib.import_module("src.mcp.fastmcp_server")
+    planner = importlib.import_module("nodes.solver_planner_node")
+    _poly_mesh(tmp_path)
+    controls = _put(tmp_path, "system/controlDict", "application icoFoam; endTime 1;")
+    monkeypatch.setattr(interactive, "load_agent_resources", lambda config: (object(), {}))
+    monkeypatch.setattr(meshing, "plan_meshing", lambda state: dict(
+        mesh_type="custom_mesh", mesh_source=None, mesh_script_action="none", mesh_subtasks=[],
+        mesh_boundary_plan=[dict(patch="wall")], pending_solver_operations=_operations("icoFoam")))
+    monkeypatch.setattr(server, "run_allrun_and_collect_errors", lambda **kw: pytest.fail("unexpected solve"))
+
+    def plan(state):
+        assert state["user_requirement"].startswith("Use the supplied mesh")
+        assert state["pending_solver_operations"] == _operations("icoFoam")
+        assert state["mesh_info"]["check_mesh_passed"]
+        assert state["mesh_boundary_plan"] == [dict(patch="wall")]
+        assert any("endTime 2" in file.content for file in state["foamfiles"].list_foamfile)
+        return dict(workflow_status="running", solver_operations=_operations("icoFoam"),
+                    solver_script_dirty=True, input_writer_mode="rewrite")
+
+    monkeypatch.setattr(planner, "solver_planner_node", plan)
+
+    def call(tool, request):
+        return asyncio.run(getattr(tool, "fn", tool)(request, SimpleNamespace()))
+
+    case = str(tmp_path)
+    mesh_result = call(server.mesh, server.StageRequest(case_dir=case, user_requirement="Use the supplied mesh"))
+    assert mesh_result["status"] == "success" and not (tmp_path / "Allrun").exists()
+    controls.write_text("application icoFoam; endTime 2;")
+    _put(tmp_path, "0/p", "internalField uniform 100; boundaryField { wall { type zeroGradient; } }")
+    assert call(server.setup_case, server.StageRequest(case_dir=case))["status"] == "success"
+    assert (tmp_path / "Allrun").read_text().splitlines()[-1] == "icoFoam"
+    info = call(server.inspect_case, server.CaseRequest(case_dir=case))
+    assert info["user_requirement"] == "Use the supplied mesh"
+    assert info["fields"]["0/p"]["boundaryField"]["wall"]["type"] == "zeroGradient"
+    assert info["settings"]["system/controlDict"]["endTime"] == "2"
+    assert info["run_status"] == "unknown"
+
+
+def test_mcp_stale_results_and_single_failed_attempt(tmp_path, monkeypatch):
+    server = importlib.import_module("src.mcp.fastmcp_server")
+    request = server.RunSimulationRequest(case_dir=str(tmp_path))
+    velocity = _put(tmp_path, "0/U", "internalField uniform (1 0 0);")
+    attempts = []
+
+    def execute(**kwargs):
+        attempts.append(kwargs["max_retries"])
+        if len(attempts) == 1:
+            _put(tmp_path, "1/U", "computed")
+            return []
+        return [dict(file="Allrun", error_content="failed at startup")]
+
+    monkeypatch.setattr(server, "run_allrun_and_collect_errors", execute)
+
+    def status():
+        return server.interactive.inspect_case(str(tmp_path), server.global_config)["run_status"]
+
+    assert server._run(request, lambda *args: None).status == status() == "success"
+    _put(tmp_path, "plot.PNG", "presentation output")
+    assert status() == "success"
+    velocity.write_text("internalField uniform (2 0 0);")
+    assert status() == "stale"
+    with pytest.raises(ValueError, match="current successful result"):
+        server.interactive.visual_review(tmp_path, server.global_config, "Assess changed case")
+    monkeypatch.setattr(server, "visualize_case", lambda *args, **kw: pytest.fail("stale render"))
+    with pytest.raises(ValueError, match="current successful run"):
+        server._visualization(server.VisualizationRequest(case_dir=str(tmp_path), quantity="velocity"), lambda *a: None)
+    assert server._run(request, lambda *args: None).status == status() == "failed"
+    assert attempts == [1, 1]
+    assert server.interactive.inspect_case(str(tmp_path), server.global_config)["last_errors"] == [
+        "Allrun: failed at startup"
+    ]
+
+
+@pytest.mark.parametrize(("planner_status", "expected"), [("running", "mesh_required"), ("failed", "failed")])
+def test_mcp_setup_stops_on_mesh_request_or_planning_failure(mesh_services, tmp_path, monkeypatch,
+                                                             planner_status, expected):
+    from services import interactive
+
+    _poly_mesh(tmp_path)
+    original = _put(tmp_path, "Allrun", "icoFoam\n")
+    monkeypatch.setattr(interactive, "load_agent_resources", lambda config: (object(), {}))
+    planner = importlib.import_module("nodes.solver_planner_node")
+    monkeypatch.setattr(planner, "solver_planner_node", lambda state: dict(
+        workflow_status=planner_status, termination_reason="Planning failed" if planner_status == "failed" else None,
+        requires_meshing=True, review_analysis="Required outlet missing", mesh_subtasks=[{"patch": "outlet"}]))
+    result = interactive.prepare_stage(tmp_path, "Add an outlet", Config(), stage="setup")
+    assert result["status"] == expected
+    if expected == "failed":
+        assert result["reason"] == "Planning failed"
+    else:
+        assert result["mesh_tasks"] == [{"patch": "outlet"}]
+    assert original.read_text() == "icoFoam\n"
+    assert not (tmp_path / "Allmesh").exists()
+
+
+def test_mcp_revise_only_persists_an_applied_amendment(tmp_path, monkeypatch):
+    server = importlib.import_module("src.mcp.fastmcp_server")
+    record = server.interactive.CaseRecord.read(tmp_path, server.global_config)
+    record.user_requirement = "Keep the mesh"
+    record.save(tmp_path)
+    calls = []
+
+    def edit(request, notify):
+        calls.append(request)
+        assert request.error_logs == []
+        assert request.review_analysis == "Adjust inlet speed"
+        updated = [] if len(calls) == 1 else ["0/U"]
+        return server.ApplyFixesResponse(status="ok" if updated else "no_changes", updated_files=updated)
+
+    monkeypatch.setattr(server, "_apply_fixes", edit)
+    request = server.Revision(case_dir=str(tmp_path), instruction="Adjust inlet speed")
+    revise = getattr(server.revise, "fn", server.revise)
+    for count in (1, 2):
+        asyncio.run(revise(request, SimpleNamespace()))
+        assert len(calls) == count
+        saved = server.interactive.CaseRecord.read(tmp_path, server.global_config)
+        assert saved.user_requirement.startswith("Keep the mesh")
+        assert ("Adjust inlet speed" in saved.user_requirement) == (count == 2)
+
+
+def test_mcp_invalid_start_does_not_claim_or_clear_files(tmp_path):
+    from services import interactive
+
+    new = tmp_path / "new"
+    with pytest.raises(ValueError, match="user_requirement"):
+        interactive.prepare_stage(new, None, Config(), stage="mesh")
+    assert not new.exists()
+    _put(new, "notes.txt", "unrelated")
+    with pytest.raises(ValueError, match="empty directory"):
+        interactive.prepare_stage(new, "Create a mesh", Config(), stage="mesh")
+    with pytest.raises(ValueError, match="Run mesh first"):
+        interactive.prepare_stage(new, "Create a case", Config(), stage="setup")
+    assert [p.name for p in new.iterdir()] == ["notes.txt"]
+
+
+def test_mcp_inspection_preserves_each_reconstruction_scheme_and_vectors(tmp_path):
+    from services import interactive
+
+    _put(tmp_path, "system/fvSchemes", """
+        interpolationSchemes { reconstruct(rho) vanLeer; reconstruct(U) vanLeerV; reconstruct(T) vanLeer; }
+    """)
+    _put(tmp_path, "0/U", "internalField uniform (1 2 3);")
+    info = interactive.inspect_case(tmp_path, Config())
+    assert info["settings"]["system/fvSchemes"]["interpolationSchemes"] == {
+        "reconstruct(rho)": "vanLeer", "reconstruct(U)": "vanLeerV", "reconstruct(T)": "vanLeer",
+    }
+    assert info["fields"]["0/U"]["internalField"] == "uniform (1 2 3)"
+
+
+def test_mcp_mesh_inspection_reports_native_counts_when_preview_fails(mesh_services, tmp_path, monkeypatch):
+    from services import interactive, visual_observation
+
+    _poly_mesh(tmp_path)
+    output = """
+    points: 12480
+    faces: 24672
+    cells: 6144
+    cylinderWall 96 192 ok (non-closed singly connected)
+    Max aspect ratio = 1.41197 OK.
+    Mesh non-orthogonality Max: 1.47878e-06 average: 0
+    Max skewness = 0.0397509 OK.
+    Mesh OK.
+    """
+    monkeypatch.setattr(meshing, "run_openfoam_utility", lambda argv, **kwargs:
+                        subprocess.CompletedProcess(argv, 0, output, ""))
+    monkeypatch.setattr(visual_observation, "observe_results", lambda *a:
+                        {"artifacts": [], "error": "Renderer unavailable"})
+    info = interactive.inspect_mesh(tmp_path, Config(), "xy")
+    assert info["quality"]["default"] == dict(
+        points=12480, faces=24672, cells=6144, patch_faces={"cylinderWall": 96},
+        max_skewness=0.0397509, max_aspect_ratio=1.41197, max_non_orthogonality=1.47878e-06)
+    assert info["artifacts"] == [] and info["preview_error"] == "Renderer unavailable"
+
+
+def test_mcp_visualization_failure_retains_existing_plot(tmp_path, monkeypatch):
+    from services.visualization import run_pyvista_script
+
+    server = importlib.import_module("src.mcp.fastmcp_server")
+    record = server.interactive.CaseRecord.read(tmp_path, server.global_config)
+    # Running an existing case directly creates a record without a saved prompt.
+    assert not record.user_requirement
+    record.save(tmp_path)
+    original = _put(tmp_path, "plots/mach.png", "original figure")
+
+    def render(case, quantity, **options):
+        ok, _, errors = run_pyvista_script(
+            case, "raise AssertionError('must not execute')", expected_pngs=["plots/mach.png"],
+            protected_inputs=options["protected_inputs"])
+        assert not ok
+        return {"pyvista_visualization": dict(success=False, error="No plot", error_logs=errors)}
+
+    monkeypatch.setattr(server, "visualize_case", render)
+    request = server.VisualizationRequest(case_dir=str(tmp_path), quantity="Zoom in on the cylinder")
+    with pytest.raises(RuntimeError, match="plots/mach.png"):
+        server._visualization(request, lambda *args: None)
+    assert original.read_text() == "original figure"
+    info = server.interactive.inspect_case(tmp_path, server.global_config)
+    assert info["png_files"] == ["plots/mach.png"]

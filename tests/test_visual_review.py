@@ -665,3 +665,55 @@ def test_runtime_repair_respects_the_pending_experiment(visual_case, target):
         delivered = restore_visual_checkpoint({**state, **outcome})
         assert delivered['visual_review_report']['selected_run'] == 'run-001'
         assert delivered['solver_execution']['executed'] and not delivered['error_logs']
+
+
+def test_standalone_visual_advice_cannot_commit_repairs_or_replace_delivery(visual_case):
+    state = visual_case
+    root = Path(state["case_dir"])
+    delivery = root / ".foamagent/visual-review/delivery.json"
+    delivery.parent.mkdir(parents=True)
+    delivery.write_text("previous graph result")
+    _responses(state, [_inspect(), _repair()])
+    result = review.review_visual_results(state, advisory=True)
+    assert result["visual_review_report"]["action"] == "repair"
+    assert "rewrite_plan" not in result and "visual_review_checkpoint" not in result
+    assert (root / "0/U").read_text() == "original input"
+    assert delivery.read_text() == "previous graph result"
+    assert (root / ".foamagent/mcp-review/report.json").is_file()
+
+
+@pytest.mark.parametrize("review_images", [False, True])
+def test_visualization_reviews_only_verified_images_in_manifest_order(tmp_path, monkeypatch, review_images):
+    from services import visualization as plots
+
+    names = ["pressure.png", "mach.png"]
+    calls = []
+
+    def invoke(prompt, system, *, pydantic_obj, **kwargs):
+        calls.append((json.loads(prompt), system, kwargs))
+        if pydantic_obj is plots.VisualizationScript:
+            return dict(script="render()", plots=[
+                dict(output_png=name, field_name=Path(name).stem, time_step="latest", description=name)
+                for name in names
+            ])
+        return dict(meets_requirements=True, feedback="Both plots match")
+
+    def render(case, script, *, expected_pngs, **kwargs):
+        assert expected_pngs == names
+        for name in names:
+            Image.new("RGB", (120, 60)).save(tmp_path / name)
+        return True, str(tmp_path / names[0]), []
+
+    monkeypatch.setattr(plots, "run_pyvista_script", render)
+    result = plots.visualize_case(str(tmp_path), "Plot pressure and Mach", llm_service=SimpleNamespace(invoke=invoke),
+                                  review_images=review_images)
+    payload, system, options = calls[-1]
+    assert len(calls) == 2 and calls[0][2] == {}
+    assert [item["width"] for item in payload["artifacts"]] == [120, 120]
+    if review_images:
+        assert options["image_paths"] == [str(tmp_path / name) for name in names]
+        assert "text evidence only" not in system
+        assert result["pyvista_visualization"]["review_basis"] == "script_and_rendered_images"
+    else:
+        assert not options and "text evidence only" in system
+        assert result["pyvista_visualization"]["review_basis"] == "script_and_artifact_metadata"

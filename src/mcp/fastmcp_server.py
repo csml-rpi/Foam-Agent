@@ -5,6 +5,7 @@ exposing OpenFOAM simulation capabilities through clean, well-typed interfaces.
 """
 
 from copy import deepcopy
+from pathlib import Path
 import os
 import json
 import subprocess
@@ -25,8 +26,8 @@ from services.plan import (
 )
 from services.input_writer import initial_write, normalise_initial_subtasks
 from services.stage_plan import check_file_targets
-from services.execution_logs import check_execution_outputs
-from services import get_llm_service
+from services.execution_logs import check_execution_outputs, declared_startup_inputs
+from services import get_llm_service, interactive
 from services.run_local import run_allrun_and_collect_errors
 from services.solver_execution import read_case_application
 
@@ -73,6 +74,10 @@ v2006 corpus and native conventions, local execution sources and validates the v
 and review/fix uses the same target convention. The native target bypasses the legacy translator.
 It requires a matching ESI v2006 runtime and target corpus.
 
+For a new step-by-step case start with mesh. Use inspect_mesh for quality and a preview.
+After acceptance, call setup_case. Resume with inspect_case using the same case_dir.
+Use revise for requested edits. Run once with run, diagnose with review and repair once with apply_fixes.
+Use visual_review for advice and visualization for plots. Stop for requested feedback before advancing.
 Existing-case import is exposed through the run_case tool. It uses the shared StateGraph workflow,
 including target detection, planning, controlled execution, review, and targeted repair.
 """
@@ -370,11 +375,18 @@ def _run(
         if not os.path.exists(request.case_dir):
             raise ValueError(f"Case directory does not exist: {request.case_dir}")
         
+        record = interactive.CaseRecord.read(request.case_dir, global_config)
+        record.last_run = "incomplete"
+        record.last_errors = []
+        record.result_signature = None
+        record.save(request.case_dir)
+        protected = declared_startup_inputs(record.solver_operations)
         error_logs = run_allrun_and_collect_errors(
             case_dir=request.case_dir,
             timeout=request.timeout,
-            max_retries=3,
+            max_retries=1,
             openfoam_target=runtime_openfoam_target(global_config),
+            protected_inputs=protected,
         )
         
         # Convert error logs to strings if they're dictionaries
@@ -403,6 +415,11 @@ def _run(
         
         status = "success" if not errors else "failed"
         
+        record.last_run = status
+        record.last_errors = errors
+        if not errors:
+            record.result_signature = record.signature_for(request.case_dir)
+        record.save(request.case_dir)
         notify('info', f"Simulation {status} with {len(errors)} error(s)")
         
         return RunSimulationResponse(
@@ -422,7 +439,7 @@ async def run(
     request: RunSimulationRequest,
     ctx: Context
 ) -> RunSimulationResponse:
-    """Run the OpenFOAM simulation locally.
+    """Run Allrun locally once. No retry or automatic repair.
 
     This function executes the Allrun script and collects any errors. Foundation
     v10 is the default runtime. An explicit ESI v2006 target sources and checks
@@ -526,7 +543,7 @@ async def review(
     when that native target is selected. Legacy translated ESI cases remain
     best-effort.
     """
-    return await run_tool(_review, request, ctx)
+    return await run_tool(_review, request, ctx, case_dir=request.case_dir)
 
 
 # ============================================================================
@@ -687,7 +704,7 @@ def _static_review(request: StaticReviewRequest, notify) -> StaticReviewReport:
 @mcp.tool(name="static_review")
 async def static_review(request: StaticReviewRequest, ctx: Context) -> StaticReviewReport:
     """Read current inputs and report definite errors and warnings before running."""
-    return await run_tool(_static_review, request, ctx)
+    return await run_tool(_static_review, request, ctx, case_dir=request.case_dir)
 
 
 # ============================================================================
@@ -841,16 +858,33 @@ def _visualization(
         if not os.path.exists(request.case_dir):
             raise ValueError(f"Case directory does not exist: {request.case_dir}")
         
+        case = Path(request.case_dir)
+        protected = []
+        review_images = False
+        if (case / ".foamagent/mcp.json").is_file():
+            record = interactive.CaseRecord.read(case, global_config)
+            if record.last_run is not None and record.result_status(case) != "success":
+                raise ValueError("No current successful run. Inspect the case before requesting a new run.")
+            protected = declared_startup_inputs(record.solver_operations)
+            # The renderer removes declared outputs before launching the script.
+            protected.extend(p.relative_to(case).as_posix() for p in case.rglob("*.[pP][nN][gG]"))
+            review_images = global_config.enable_visual_review and global_config.model_provider == "openai-codex"
         result = visualize_case(
             request.case_dir,
             request.quantity,
+            protected_inputs=protected,
+            review_images=review_images,
             max_loop=max(1, min(global_config.max_loop, 2)),
             timeout_s=max(1, min(global_config.max_time_limit, 180)),
             config=global_config,
         )
         visualization_result = result["pyvista_visualization"]
         if not visualization_result["success"]:
-            raise RuntimeError(visualization_result["error"])
+            details = visualization_result.get("error_logs") or []
+            message = visualization_result["error"]
+            if details:
+                message += f"\n{str(details[-1])[-2000:]}"
+            raise RuntimeError(message)
         artifacts = result["plot_outputs"]
         script = visualization_result["script"]
         
@@ -881,6 +915,92 @@ async def visualization(
     """
     return await run_tool(_visualization, request, ctx, case_dir=request.case_dir, log_output=True)
 
+
+class CaseRequest(BaseModel):
+    case_dir: str = Field(pattern=r"\S", description="Live case directory on the MCP server")
+
+
+class StageRequest(CaseRequest):
+    user_requirement: str | None = Field(
+        default=None, pattern=r"\S",
+        description="Full current requirement. Omit to reuse the last saved requirement.",
+    )
+
+
+class MeshInspection(CaseRequest):
+    view: Literal["xy", "xz", "yz", "isometric"] = "xy"
+
+
+class Revision(CaseRequest):
+    instruction: str = Field(pattern=r"\S", description="Requested input changes and constraints to preserve")
+
+
+@mcp.tool()
+async def mesh(request: StageRequest, ctx: Context) -> dict:
+    """First tool for new cases. Build or revise a mesh using the full physical requirement.
+    On an existing case, supply the updated requirement. Runs mesh operations and checkMesh, never the solver.
+    """
+    def execute(req, notify):
+        return interactive.prepare_stage(req.case_dir, req.user_requirement, global_config, stage="mesh")
+
+    return await run_tool(execute, request, ctx, case_dir=request.case_dir)
+
+
+@mcp.tool()
+async def inspect_mesh(request: MeshInspection, ctx: Context) -> dict:
+    """Check the actual mesh and return quality metrics, patch bounds and a PNG preview."""
+    def inspect(req, notify):
+        return interactive.inspect_mesh(req.case_dir, global_config, req.view)
+
+    return await run_tool(inspect, request, ctx, case_dir=request.case_dir)
+
+
+@mcp.tool()
+async def setup_case(request: StageRequest, ctx: Context) -> dict:
+    """Write solver inputs only after mesh has built a valid mesh. Never remesh or solve.
+    Use after mesh instead of the legacy plan/input_writer pair.
+    """
+    def execute(req, notify):
+        return interactive.prepare_stage(req.case_dir, req.user_requirement, global_config, stage="setup")
+
+    return await run_tool(execute, request, ctx, case_dir=request.case_dir)
+
+
+@mcp.tool()
+async def inspect_case(request: CaseRequest, ctx: Context) -> dict:
+    """Resume from live fields, settings, run status and errors. For a new directory start with mesh."""
+    def inspect(req, notify):
+        return interactive.inspect_case(req.case_dir, global_config)
+
+    return await run_tool(inspect, request, ctx, case_dir=request.case_dir)
+
+
+@mcp.tool()
+async def revise(request: Revision, ctx: Context) -> ApplyFixesResponse:
+    """Apply one requested file edit pass without executing scripts. Use mesh to rebuild a mesh."""
+    def edit(req, notify):
+        record = interactive.CaseRecord.read(req.case_dir, global_config)
+        requirement = (record.user_requirement + "\nUser amendment: " + req.instruction).strip()
+        changes = ApplyFixesRequest(
+            case_dir=req.case_dir, error_logs=[], review_analysis=req.instruction,
+            user_requirement=requirement,
+        )
+        result = _apply_fixes(changes, notify)
+        if result.updated_files:
+            record.user_requirement = requirement
+            record.save(req.case_dir)
+        return result
+
+    return await run_tool(edit, request, ctx, case_dir=request.case_dir)
+
+
+@mcp.tool()
+async def visual_review(request: StageRequest, ctx: Context) -> dict:
+    """Inspect a successful MCP run using images and measurements. Recommend changes without rerunning."""
+    def inspect(req, notify):
+        return interactive.visual_review(req.case_dir, global_config, req.user_requirement)
+
+    return await run_tool(inspect, request, ctx, case_dir=request.case_dir)
 
 
 if __name__ == "__main__":

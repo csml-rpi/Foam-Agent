@@ -104,13 +104,17 @@ Settings live in `src/config.py`; see [configuration](docs/usage.md#configuratio
 
 ## MCP Integration
 
-After [local installation](docs/usage.md#local-installation), register the server with Claude Code:
+After [local installation](docs/usage.md#local-installation), register the server with your client.
 
 ```bash
+# Codex
+codex mcp add foamagent -- foamagent-mcp
+
+# Claude Code
 claude mcp add foamagent -- foamagent-mcp
 ```
 
-The repository also includes the `/foam` Claude Code skill. See the [MCP guide](docs/mcp.md) for other clients, HTTP/Docker setup, tool arguments, and workflow limits.
+Use the [step-by-step guide](docs/mcp.md#step-by-step-simulation) to inspect the mesh, edit boundary conditions and resume a case from disk. The repository includes the Codex `$foam-agent` and Claude Code `/foam` skills.
 
 ## Usage and Project Layout
 

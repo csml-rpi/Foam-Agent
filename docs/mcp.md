@@ -4,9 +4,13 @@ Foam-Agent exposes planning, file generation, execution, repair, and visualizati
 
 ## Client Setup
 
-Register with Claude Code:
+Register with your preferred client.
 
 ```bash
+# Codex
+codex mcp add foamagent -- foamagent-mcp
+
+# Claude Code
 claude mcp add foamagent -- foamagent-mcp
 ```
 
@@ -53,10 +57,75 @@ Point the HTTP client at the server:
 
 For a remote host, use a reachable address or SSH port forwarding. The module entry point `python -m src.mcp.fastmcp_server` retains its HTTP/localhost defaults. The compatibility entry point `python -m src.mcp.start_mcp` reads `MCP_TRANSPORT`, `MCP_HOST`, and `MCP_PORT` (defaults: stdio, `0.0.0.0`, 7860).
 
+## Step-by-step simulation
+
+Use the [Codex skill](../.agents/skills/foam-agent/SKILL.md) or ask any MCP client to
+stop after each requested operation. The client decides when to continue.
+Each tool runs synchronously on the server. For long model calls and CFD runs, set
+a client tool timeout longer than the operation. In Codex this is
+`tool_timeout_sec` under `[mcp_servers.foamagent]`.
+
+For example, start a small cylinder case with `mesh`.
+
+```json
+{
+  "request": {
+    "case_dir": "/work/cylinder",
+    "user_requirement": "2D inviscid Mach 2 flow over a cylinder of radius 0.05 m at the origin. Use rhoCentralFoam, perfect air, p=101325 Pa, T=300 K, U=(694.38 0 0) m/s initially and upstream. Use a slip wall and an annular blockMesh O-grid with 96 circumferential and 48 radial cells graded toward the body. Split the outer circle of radius 1 m at x=0 into upstream and downstream halves. One cell thick with empty front and back. Run serially to 0.003 s with maxCo 0.4."
+  }
+}
+```
+
+Keep the physical specification in `user_requirement`. Give turn-specific
+instructions such as “stop here” to the client. Use a new directory or a working
+copy you intend to edit. Existing case files are edited in place.
+
+| Next action | Tool | Extra fields inside `request`, alongside the same `case_dir` |
+|---|---|---|
+| Check the mesh and view the PNG | `inspect_mesh` | Optional `view` is `xy` (default), `xz`, `yz` or `isometric` |
+| Refine and rebuild | `mesh` | Updated full `user_requirement` |
+| Write physics on the current mesh | `setup_case` | Optional replacement `user_requirement` |
+| Read actual initial and boundary conditions | `inspect_case` | None |
+| Edit files without running scripts | `revise` | `"instruction": "Change inlet and initial static pressure to 100000 Pa. Preserve Mach number and temperature."` |
+| Check inputs | `static_review` | Current `user_requirement` |
+| Solve once | `run` | Optional `timeout` in seconds |
+| Inspect the solution without changing it | `visual_review` | Optional `user_requirement` to evaluate |
+| Plot the saved result | `visualization` | `"quantity": "Plot Mach number near the body at the last saved time."` |
+
+After a restart, call `inspect_case` with only `case_dir`. The server reloads
+the files and a small `.foamagent/mcp.json` record. The response includes
+`run_status` and the last attempt’s `last_errors` for diagnosis. Direct edits are visible on
+the next call. Dictionary values are literal, so check includes and macros in
+the original files. Keep one writer per case. A pause is a gap between calls.
+There is no background job or solver restart from a saved time.
+
+Check the status after every stage. If setup reports `mesh_required`, review
+the requested changes before calling `mesh` again. Rebuild a mesh after editing
+its generator. A failed `run` returns diagnostics. Use `review` and
+`apply_fixes` for one correction, then explicitly call `run` to try again.
+`visual_review` needs a successful standalone `run` whose inputs and results
+are still current. A stale run cannot establish the accuracy of edited inputs.
+Review images and advice are under `.foamagent/mcp-review/`. Ask for a fresh
+PNG name when revising a plot. After a recorded run, `visualization` also checks
+that the result is current. With `openai-codex` and visual review enabled, the
+reviewer sees the new PNGs alongside the script. The renderer protects earlier
+PNG paths in step-by-step cases. `inspect_case.png_files` lists
+files on disk, including drafts. Use the successful visualization response to
+identify accepted plots.
+
+Try the [bow shock lab](../examples/mach2-cylinder/README.md) for a complete
+sequence with a mesh decision, a pause, an inlet edit and a pressure comparison.
+
 ## Tools and Arguments
 
 | Tool | Purpose |
 |---|---|
+| `mesh` | Plan, generate or revise a mesh and check its handoff |
+| `inspect_mesh` | Check actual mesh quality and render a preview |
+| `setup_case` | Plan and write solver inputs against the current mesh |
+| `inspect_case` | Read live settings, fields and result status |
+| `revise` | Make one file-scoped edit pass |
+| `visual_review` | Inspect a completed standalone run and recommend changes |
 | `plan` | Analyze requirements and select case metadata and files |
 | `input_writer` | Generate input files and `Allrun` using the selected target |
 | `static_review` | Read current inputs and report syntax, consistency, and requirement issues without running or editing |
@@ -101,7 +170,7 @@ All paths refer to the server's filesystem. Generated `input_writer` cases defau
 
 ## Workflows
 
-For generated cases, the client calls `plan` → `input_writer` → `static_review` → `run`, then `review` → `apply_fixes` → `run` as needed, with optional visualization. Static review and its fixes happen only before the first run in the recommended workflow. Fast workflows may skip `static_review`. The client controls the repair limit. `apply_fixes` requires `case_dir`, `error_logs`, `review_analysis`, and `user_requirement`; `no_changes` indicates that no files were updated.
+For legacy one-shot generation, the client calls `plan` → `input_writer` → `static_review` → `run`, then `review` → `apply_fixes` → `run` as needed, with optional visualization. Static review and its fixes happen only before the first run in the recommended workflow. Fast workflows may skip `static_review`. The client controls the repair limit. `apply_fixes` requires `case_dir`, `error_logs`, `review_analysis`, and `user_requirement`; `no_changes` indicates that no files were updated.
 
 Pass the Planner's dependency-ordered subtasks to sequential `input_writer`.
 
@@ -120,7 +189,7 @@ repair budget. It retains canonical inputs under `report/inputs/workflow-*/`.
 Writer edits and successful mesh handoffs update these sources; execution restores
 them into `work/`. Standalone `run` executes the supplied case directly.
 
-Individual tools do not execute the complete graph. `run` is local-only and executes directly, without automatic static review; there is no standalone meshing or HPC tool. Use the CLI graph for generated-case Gmsh/custom-mesh and HPC routing; use `run_case` for the imported-case graph, including automatic static review in careful mode and its configured repair limits. [HPC monitoring limits](usage.md#hpc-execution-and-monitoring) apply to that graph.
+Standalone stages execute locally. Use the CLI graph for automatic HPC routing or `run_case` for the complete imported-case graph with automatic static review in careful mode and its configured repair limits. [HPC monitoring limits](usage.md#hpc-execution-and-monitoring) apply to that graph.
 
 Standalone `run` executes Allrun directly. Success requires zero exit, normal native
 solver completion and a result field created or rewritten during this attempt,
@@ -159,4 +228,4 @@ Cloned repositories include the [`/foam` skill](../.claude/skills/foam.md):
 /foam Simulate lid-driven cavity flow at Re=1000
 ```
 
-The skill orchestrates individual tools with up to five repair attempts and optional visualization. It uses the server's selected target; it does not add meshing or HPC tools.
+The skill orchestrates individual tools with up to five repair attempts and optional visualization. It uses the server's selected target; it follows the original plan and file generation workflow.

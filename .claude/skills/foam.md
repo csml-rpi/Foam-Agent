@@ -6,7 +6,9 @@ user_invocable: true
 
 # Foam-Agent: Automated CFD Simulation
 
-You are orchestrating a complete OpenFOAM CFD simulation workflow using the Foam-Agent MCP tools. Follow these steps in order:
+For a step-by-step request, a pause for inspection or a resumed case, follow
+[the shared interactive instructions](../../.agents/skills/foam-agent/SKILL.md).
+Stop after the requested step. Use the workflow below for a complete simulation.
 
 ## Input
 

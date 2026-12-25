@@ -237,6 +237,7 @@ def visualize_case(
     config: Optional[Any] = None,
     protected_inputs=(),
     source_input_dir: str | None = None,
+    review_images: bool = False,
 ) -> Dict[str, Any]:
     """Generate requested plots and retry execution or requirement-review failures."""
     if not case_dir:
@@ -292,15 +293,29 @@ def visualize_case(
             output_path = str((Path(case_dir) / plot.output_png).resolve())
             with Image.open(output_path) as image:
                 artifacts.append({**plot.model_dump(), "output_path": output_path, "width": image.width, "height": image.height})
-        review_response = llm_client.invoke(
-            json.dumps({"user_requirement": user_requirement, "script": proposal.script, "artifacts": artifacts}, ensure_ascii=False),
+        review_prompt = (
             "Review whether the executed visualization code and verified PNG artifact metadata implement "
             "ALL original visualization requirements. Check quantities, time selection, slices, views, "
             "labels and requested image count. A created PNG alone is not sufficient. Check the actual "
             "code, not just its declared manifest; reject omitted requirements or silent substitutions. "
-            "You have text evidence only, not image pixels: do not claim visual inspection. "
-            "Return meets_requirements=false with actionable feedback when requirements are not implemented.",
+        )
+        review_options = {}
+        if review_images:
+            review_options["image_paths"] = [a["output_path"] for a in artifacts]
+            review_prompt += (
+                "The renderer exited successfully. The attached images are its verified outputs in "
+                "manifest order. Inspect the visible results, including framing, labels and readability. "
+                "Count the requested outputs of this call. Earlier plots are separate artifacts. "
+                "The host verifies PNGs and protects existing plot paths before execution. "
+                "Do not require the script to repeat those checks. "
+            )
+        else:
+            review_prompt += "You have text evidence only, not image pixels: do not claim visual inspection. "
+        review_response = llm_client.invoke(
+            json.dumps({"user_requirement": user_requirement, "script": proposal.script, "artifacts": artifacts}, ensure_ascii=False),
+            review_prompt + "Return meets_requirements=false with actionable feedback when requirements are not implemented.",
             pydantic_obj=VisualizationReview,
+            **review_options,
         )
         review = VisualizationReview.model_validate(review_response)
         if not review.meets_requirements:
@@ -311,7 +326,9 @@ def visualize_case(
             strategy="llm_script" if attempt == 1 else "llm_fixed_script",
         )
         result["pyvista_visualization"]["requirement_review"] = review.model_dump()
-        result["pyvista_visualization"]["review_basis"] = "script_and_artifact_metadata"
+        result["pyvista_visualization"]["review_basis"] = (
+            "script_and_rendered_images" if review_images else "script_and_artifact_metadata"
+        )
         return result
 
     return _visualization_failure(

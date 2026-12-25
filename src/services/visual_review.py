@@ -226,7 +226,7 @@ def _evidence_ids(study, history, turns, artifacts):
     return ids
 
 
-def review_visual_results(state):
+def review_visual_results(state, *, advisory=False):
     """Observe a successful current result; return a verdict or stage repair tasks."""
     config = state["config"]
     if not config.enable_visual_review:
@@ -234,7 +234,8 @@ def review_visual_results(state):
     history = list(state.get("visual_review_history") or [])
     round_number = len(history) + 1
     journal = ReviewHistory(state["case_dir"], state.get("case_import_report_dir"))
-    relative_dir = f".foamagent/visual-review/round-{round_number:03d}"
+    relative_dir = (".foamagent/mcp-review" if advisory else
+                    f".foamagent/visual-review/round-{round_number:03d}")
     round_path = safe_case_path(state["case_dir"], relative_dir, "report.json").parent
     turns, artifacts, response_errors = [], [], []
     def rejected_response(event, **details):
@@ -251,7 +252,7 @@ def review_visual_results(state):
         execution = state.get("solver_execution") or {}
         if not execution.get("executed") or execution.get("error_logs") or state.get("error_logs"):
             raise ValueError("Visual Review requires a successfully executed current result")
-        if not history:
+        if not history and not advisory:
             publish_result(state, "run-001", review_status="pending")
         client = get_llm_service(state.get("llm_service"), config)
         protected = canonical_input_protections(
@@ -374,7 +375,7 @@ def review_visual_results(state):
             repairs.update(assess_experiment(state, study, current_id, step.experiment_assessment,
                                             action=step.action))
             selected_id = (study["experiments"][-1]["selected_run"] if step.experiment_assessment else current_id)
-            if step.action == "repair":
+            if step.action == "repair" and not advisory:
                 if not rerun_budget["remaining"]:
                     report.update(action="unresolved", repair=None,
                                   summary="Visual correction requested after the rerun budget was exhausted: " + step.summary)
@@ -426,7 +427,7 @@ def review_visual_results(state):
         if (study["experiments"] and study["experiments"][-1].get("selected_run")
                 and study["experiments"][-1].get("candidate") == current_id):
             report["selected_run"] = study["experiments"][-1]["selected_run"]
-        study_path = safe_case_path(state["case_dir"], ".foamagent/visual-review", "study.json")
+        study_path = safe_case_path(state["case_dir"], relative_dir if advisory else ".foamagent/visual-review", "study.json")
         study_path.parent.mkdir(parents=True, exist_ok=True)
         study_path.write_text(json.dumps(study, ensure_ascii=False, indent=2), encoding="utf-8")
     record = {"round": round_number, "input_fingerprint": state.get("last_run_input_fingerprint"),
@@ -437,6 +438,9 @@ def review_visual_results(state):
     safe_case_path(round_path, "", "report.json").write_text(
         json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
     history.append(record)
+    if advisory:
+        # Standalone review never selects deliveries, saves checkpoints or applies a repair.
+        return {"visual_review_report": report, "visual_review_history": history}
     journal.append("visual_review", stage="solver", report=report,
                    observation_count=len(turns), artifacts=[item["output_path"] for item in artifacts])
     _save_summary(state, report)
